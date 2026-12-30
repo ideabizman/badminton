@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>배드민턴 대진표 만들기</title>
-  <link rel="stylesheet" href="style.css?v=2026-10-22-w7c2">
+  <link rel="stylesheet" href="style.css?v=2026-12-30-w2-1b">
 </head>
 <body>
   <header class="top">
@@ -14,47 +14,87 @@
 
   <nav class="steps" aria-label="진행 단계">
     <ol>
-      <li><button type="button" data-step="settings">① 설정</button></li>
-      <li><button type="button" data-step="roster">② 명단</button></li>
-      <li><button type="button" data-step="result">③ 결과</button></li>
+      <li><button type="button" data-step="home">① 모임</button></li>
+      <li><button type="button" data-step="settings">② 설정</button></li>
+      <li><button type="button" data-step="roster">③ 명단</button></li>
+      <li><button type="button" data-step="result">④ 결과</button></li>
     </ol>
     <p class="step-msg" id="step-msg" role="status"></p>
   </nav>
 
   <main>
-    <!-- 0. 첫 화면 -->
+    <!-- ① 모임 = 첫 화면 (개정 15·16): 지금 모임 → 새 대진표 / 회원 명단 / 다시 보기 -->
     <section id="view-home" class="view">
-      <p class="lead">모임 시각과 코트 수, 참가자 명단을 넣으면 매 경기 파트너와 상대가 바뀌는 복식 대진표를 만들어 드립니다.<br>
+      <div class="notice" id="home-store-notice" hidden></div>
+      <div id="home-group" class="group-bar" hidden>
+        <span class="group-label">지금 모임</span>
+        <button type="button" id="group-pick" class="group-pick" aria-expanded="false"></button>
+        <button type="button" id="group-manage" class="subtle">모임 관리</button>
+      </div>
+      <div id="group-list" class="group-list" hidden></div>
+      <p class="lead">회원 명단에서 오늘 오는 사람만 표시하면, 매 경기 파트너와 상대가 바뀌는 복식 대진표를 만들어 드립니다.<br>
         명단은 이 기기 안에서만 쓰고, 어디로도 보내지 않습니다.</p>
       <div class="home-buttons">
+        <div id="home-draft" class="notice" hidden>
+          <p id="home-draft-text"></p>
+          <button type="button" id="home-draft-go">이어서</button>
+        </div>
         <button type="button" class="big primary" id="home-today" hidden>오늘 대진 이어서</button>
         <p class="hint" id="home-today-hint" hidden></p>
+        <div id="home-empty" hidden>
+          <p><b>먼저 모임을 만드세요</b></p>
+          <div class="home-buttons">
+            <button type="button" class="big primary" id="home-new-group">새 모임</button>
+            <button type="button" class="big" id="home-restore">백업 파일에서 복원</button>
+            <button type="button" class="big" id="home-from-last" hidden></button>
+          </div>
+        </div>
         <button type="button" class="big primary" id="home-new">새 대진표 만들기</button>
-        <button type="button" class="big" id="home-last">지난 명단으로 시작</button>
-        <p class="hint" id="home-last-hint"></p>
+        <button type="button" class="big" id="home-members">회원 명단 관리</button>
+        <div id="home-backup-hint"></div>
         <div class="replay">
           <label for="home-seed">대진 번호로 다시 보기</label>
           <div class="row">
             <input id="home-seed" inputmode="numeric" maxlength="6" placeholder="6자리 숫자">
             <button type="button" id="home-replay">다시 보기</button>
           </div>
-          <p class="hint">같은 설정과 같은 명단(참가·퇴장 시각 포함)이면 같은 대진이 나옵니다. 다음 화면에서 설정과 명단을 넣어 주세요.</p>
+          <p class="hint">같은 설정과 같은 명단(참가·퇴장 시각 포함)이면 같은 대진이 나옵니다. 번호만 넣으면 그날 온 사람과 시각을 직접 맞춰야 합니다.</p>
+          <div class="row">
+            <button type="button" id="home-replay-excel">그날 대진표 Excel로</button>
+            <input type="file" id="replay-file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+          </div>
+          <p class="hint">이 앱이 저장한 대진표 파일을 고르면 그날의 명단·시각·설정·번호를 채웁니다. 회원 명단은 바뀌지 않습니다.</p>
           <p class="error" id="home-seed-error"></p>
         </div>
       </div>
+      <p class="hint" id="home-store-hint"></p>
     </section>
 
-    <!-- ① 설정 (5절: 먼저 정함) -->
+    <!-- 모임 관리 · 회원 명단 (4.0.1–4.0.3, 내용은 club.js). ① 안의 화면 -->
+    <section id="view-groups" class="view" hidden><div id="groups-body"></div></section>
+    <section id="view-members" class="view" hidden><div id="members-body"></div></section>
+
+    <!-- ② 설정 (5절: 먼저 정함) -->
     <section id="view-settings" class="view" hidden>
       <div class="notice" id="settings-notice" hidden></div>
-      <div class="form-grid">
-        <label>날짜 <input type="date" id="set-date"></label>
-        <label>시작 시각 <input type="time" id="set-start"></label>
-        <label>종료 시각 <input type="time" id="set-end">
-          <small>마지막 경기가 이 시각까지 끝납니다.</small></label>
-        <label>경기 시간(분) <input type="number" id="set-minutes" min="1" step="1"></label>
-        <label>코트 수 <input type="number" id="set-courts" min="1" step="1">
-          <small>쓸 수 있는 코트 수</small></label>
+      <!-- 경기 방식 (5절 개정 15): 친선 개인전만 동작, 나머지는 흐리게 -->
+      <div class="mode-box">
+        <p class="rest-label">경기 방식</p>
+        <div class="choices" id="set-mode" role="group" aria-label="경기 방식"></div>
+        <p class="hint" id="mode-msg" role="status"></p>
+      </div>
+      <!-- 입력 칸 (5절 개정 16): 날짜·시작·종료 / 경기 시간·코트 수 / 1인당 최대. 작은 설명은 줄 아래에 한 번 -->
+      <div class="set-grid">
+        <div class="set-row three">
+          <label>날짜 <input type="date" id="set-date"></label>
+          <label>시작 <input type="time" id="set-start"></label>
+          <label>종료 <input type="time" id="set-end"></label>
+        </div>
+        <small>마지막 경기가 종료 시각까지 끝납니다.</small>
+        <div class="set-row two">
+          <label>경기 시간(분) <input type="number" id="set-minutes" min="1" step="1"></label>
+          <label>코트 수 <input type="number" id="set-courts" min="1" step="1"></label>
+        </div>
         <label>1인당 최대 경기 수 (선택) <input type="number" id="set-max" min="1" step="1" placeholder="제한 없음">
           <small>넣으면 누구도 이 수를 넘지 않습니다. 남는 자리는 마지막 시간대부터 비웁니다.</small></label>
       </div>
@@ -67,9 +107,9 @@
       </div>
     </section>
 
-    <!-- ② 명단 -->
+    <!-- ③ 명단 -->
     <section id="view-roster" class="view" hidden>
-      <!-- 카톡 안 브라우저에서만 보인다 (4.3: ② 명단 화면 첫머리) -->
+      <!-- 카톡 안 브라우저에서만 보인다 (4.3: ③ 명단 화면 첫머리) -->
       <div class="warn-box" id="kakao-notice" hidden>
         <p><b>카톡 안에서는 Excel 저장과 이미지 공유가 되지 않습니다.</b> 대진표를 만들어 저장·공유하려면 삼성 인터넷·Chrome으로 열어 주세요.</p>
         <div class="row">
@@ -79,39 +119,16 @@
         <p class="hint" id="kakao-copy-msg"></p>
       </div>
       <div class="notice" id="replay-notice" hidden></div>
-      <div class="tabs" role="tablist">
-        <button type="button" role="tab" data-method="direct" class="active">직접 입력</button>
-        <button type="button" role="tab" data-method="excel">Excel 불러오기</button>
+      <!-- 오늘 명단 (4.0.4): 이름 버튼 → 참가 ↔ 불참, [시각 입력]을 켜면 이름 → 사람 카드(누른 줄 바로 아래) -->
+      <p class="att-title" id="att-title"></p>
+      <div class="att-bar">
+        <button type="button" id="att-time" aria-pressed="false">시각 입력 ○</button>
+        <span class="hint" id="att-help"></span>
       </div>
-
-      <div class="method" id="method-excel" hidden>
-        <p>이름·성별·급수 열이 있는 Excel 파일(.xlsx)을 고르세요. 참가 시각·퇴장 시각 열이 있으면 함께 읽습니다. 첫 번째 시트의 첫 줄을 열 이름으로 읽습니다.</p>
-        <input type="file" id="excel-file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
-        <p class="error" id="excel-error"></p>
-        <div id="column-picker" class="box" hidden>
-          <p><b>열 이름을 알아볼 수 없습니다.</b> 어느 열이 무엇인지 골라 주세요.</p>
-          <div class="picker-grid">
-            <label>이름 <select id="pick-name"></select></label>
-            <label>성별 <select id="pick-gender"></select></label>
-            <label>급수 <select id="pick-grade"></select></label>
-            <label>참가 시각 <select id="pick-arrival"></select></label>
-            <label>퇴장 시각 <select id="pick-leave"></select></label>
-          </div>
-          <button type="button" id="pick-apply" class="primary">이 열로 불러오기</button>
-        </div>
-      </div>
-
-      <div class="table-wrap">
-        <table class="roster">
-          <thead><tr><th>#</th><th>이름</th><th>성별</th><th>급수</th><th>참가 시각</th><th>퇴장 시각</th><th>확인</th><th></th></tr></thead>
-          <tbody id="roster-body"></tbody>
-        </table>
-      </div>
-      <div class="row">
-        <button type="button" id="roster-add">+ 한 명 추가</button>
-        <button type="button" id="roster-clear" class="subtle">모두 지우기</button>
-      </div>
-      <p class="hint">성별은 남/여, 급수는 A·B·C·D·초심 중에서 고릅니다. 늦게 오는 사람·일찍 가는 사람만 참가·퇴장 시각을 바꿉니다. ⚠ 표시가 있으면 고쳐 주세요.</p>
+      <div id="att-names" class="att-names" role="group" aria-label="오늘 명단"></div>
+      <div class="row"><button type="button" id="att-guest" class="att-guest">＋ 게스트</button></div>
+      <p class="att-sum" id="att-sum" role="status"></p>
+      <div id="att-warn"></div>
 
       <div class="summary" id="roster-summary"></div>
       <div class="box" id="roster-preview"></div>
@@ -121,6 +138,7 @@
           <small>6자리 숫자. 같은 번호를 넣으면 같은 대진을 다시 만듭니다.</small></label>
       </div>
       <div class="actions">
+        <button type="button" id="roster-home">처음으로</button>
         <button type="button" id="roster-back">이전</button>
         <button type="button" id="roster-run" class="primary">대진 만들기</button>
       </div>
@@ -133,7 +151,7 @@
       <div class="warn-box" id="run-fail" hidden></div>
     </section>
 
-    <!-- ③ 결과 -->
+    <!-- ④ 결과 -->
     <section id="view-result" class="view" hidden>
       <div class="warn-box" id="result-stale" hidden>
         <p><b>명단·설정이 바뀌었습니다. [다시 만들기]를 눌러야 반영됩니다</b></p>
@@ -164,6 +182,7 @@
         <button type="button" id="result-image">이미지 공유</button>
         <button type="button" id="result-again">다시 만들기 (새 번호)</button>
         <button type="button" id="result-roster">명단으로</button>
+        <button type="button" id="result-home">처음으로</button>
       </div>
       <p class="hint" id="result-rest-msg"></p>
       <!-- 카톡 안에서 [Excel 저장]·[이미지 공유]를 누르면 저장·공유 대신 보인다 (4.3) -->
@@ -178,7 +197,7 @@
       <p class="error" id="result-error"></p>
     </section>
 
-    <!-- 진행 중 변경 (8.1, 개정 10): ③ 결과 위에 겹쳐 여는 화면. 위에서부터 기준 → 바뀐 사람 → 미리보기, [재편성하기]는 아래 고정 -->
+    <!-- 진행 중 변경 (8.1, 개정 10): ④ 결과 위에 겹쳐 여는 화면. 위에서부터 기준 → 바뀐 사람 → 미리보기, [재편성하기]는 아래 고정 -->
     <section id="view-rest" class="view" hidden>
       <h2 class="rest-title">진행 중 변경</h2>
       <p class="hint">지금 경기까지는 그대로 두고, 그 뒤 시간을 바뀐 명단에 맞춰 다시 짭니다. 종료 시각·코트 수·경기 시간은 그대로입니다.</p>
@@ -226,16 +245,25 @@
     </section>
   </main>
 
+  <!-- 저장하지 못했을 때·다른 창에서 바뀌었을 때 (store.js의 결과) -->
+  <div class="store-msg" id="store-msg" role="alert" hidden>
+    <span id="store-msg-text"></span>
+    <button type="button" id="store-reload">새로 읽기</button>
+    <button type="button" id="store-msg-close" class="subtle">닫기</button>
+  </div>
+
   <footer class="foot">명단은 이 기기의 브라우저 안에서만 처리됩니다. 외부로 보내지 않습니다.<br>
     <span id="build-info"></span></footer>
 
   <!-- 순서대로 불러온다 (file://에서도 동작하도록 모듈을 쓰지 않음)
        ?v= 는 다시 올렸을 때 휴대폰이 옛 파일을 쓰지 않게 하려는 것 (12절). 올릴 때마다 app.js의 UI_BUILD와 같은 날짜로 바꾼다 -->
-  <script src="lib/exceljs.min.js?v=2026-10-22-w7c2"></script>
-  <script src="scheduler.js?v=2026-10-22-w7c2"></script>
-  <script src="checker.js?v=2026-10-22-w7c2"></script>
-  <script src="advice.js?v=2026-10-22-w7c2"></script>
-  <script src="image.js?v=2026-10-22-w7c2"></script>
-  <script src="app.js?v=2026-10-22-w7c2"></script>
+  <script src="lib/exceljs.min.js?v=2026-12-30-w2-1b"></script>
+  <script src="scheduler.js?v=2026-12-30-w2-1b"></script>
+  <script src="checker.js?v=2026-12-30-w2-1b"></script>
+  <script src="advice.js?v=2026-12-30-w2-1b"></script>
+  <script src="image.js?v=2026-12-30-w2-1b"></script>
+  <script src="store.js?v=2026-12-30-w2-1b"></script>
+  <script src="club.js?v=2026-12-30-w2-1b"></script>
+  <script src="app.js?v=2026-12-30-w2-1b"></script>
 </body>
 </html>

@@ -39,7 +39,7 @@
     }
     var small = settings.courts === 1 && n <= SMALL_GROUP_MAX;
     if (small) {
-      items.push({ kind: "B", text: "인원이 적어 같은 사람끼리 자주 만나게 됩니다. ① 설정에서 1인당 최대 경기 수를 넣어(예: 3) 보세요." });
+      items.push({ kind: "B", text: "인원이 적어 같은 사람끼리 자주 만나게 됩니다. ② 설정에서 1인당 최대 경기 수를 넣어(예: 3) 보세요." });
     }
     var late = iv.people.filter(function (p) { return p.late; });
     var early = iv.people.filter(function (p) { return p.early; });

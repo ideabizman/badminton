@@ -1,13 +1,13 @@
 /*
  * app.js — 화면 동작. 대진 생성 규칙은 scheduler.js, 자기 점검은 checker.js, 실패 안내는 advice.js에 있다.
  * 명단은 이 브라우저 안에서만 다루고, 외부로 보내지 않는다.
- * 개정 8 (W5b): ① 설정 → ② 명단 → ③ 결과. 1인당 경기 수는 입력하지 않고 참여 시간에 비례해 계산한다.
- * 개정 10 (W7): ③ 결과의 [진행 중 변경] → 진행 중 재편성 화면(8.1). 오늘 대진은 이 기기에만 저장한다(plan_w7.md 2.2).
+ * 개정 16 (W2-1b): ① 모임(첫 화면) → ② 설정 → ③ 명단 → ④ 결과. 1인당 경기 수는 입력하지 않고 참여 시간에 비례해 계산한다.
+ * 개정 15 (W2-1): ③ 명단은 모임 회원의 오늘 명단(이름 버튼·사람 카드·게스트). 모임·회원 저장은 store.js, 그 화면은 club.js.
+ * 개정 10 (W7): ④ 결과의 [진행 중 변경] → 진행 중 재편성 화면(8.1). 오늘 대진은 이 기기에만 저장한다(plan_w7.md 2.2).
  */
 (function () {
   "use strict";
 
-  var STORAGE_KEY = "w_badminton_last_roster";   // 명단 + 설정(plan 2.7)을 함께 저장
   var TODAY_KEY = "w_badminton_today";            // 재편성용 오늘 대진 (plan_w7.md 2.2, 이 기기 안에만)
   var TODAY_FORMAT = 1;
   var CHANGE_LABEL = { same: "그대로", absent: "불참", arrival: "참가 시각 변경", leave: "일찍 감", "new": "새로 옴" };
@@ -24,17 +24,21 @@
   var STEP_BUDGET_MS = 40;     // 한 번에 계산하는 시간. 그 사이에 화면을 다시 그린다
   // 화면 수정일 (12절: 다시 올린 뒤 새 화면이 보이는지 확인용). 생성 결과와 관계없으므로 SCHEDULER_VERSION과 따로 둔다.
   // 바꿀 때 index.html의 ?v= 날짜도 함께 바꾼다
-  var UI_BUILD = "2026-10-22 W7c2";
+  var UI_BUILD = "2026-12-30 W2-1b";
   var STALE_MSG = "명단·설정이 바뀌었습니다. [다시 만들기]를 눌러야 반영됩니다";
   // 카톡 안 브라우저 (4.3). 브라우저 정보는 이 기기 안에서 읽기만 한다
   var IN_KAKAO = /KAKAOTALK/i.test(navigator.userAgent || "");
 
   var state = {
-    roster: [],             // [{name, gender, grade, arrival, leave, xa, xl}] (입력 그대로, 정리는 normalize에서). xa·xl = Excel에서 온 값
+    groupId: null,          // 이 화면의 오늘 명단이 어느 모임 것인지 (지금 모임과 보통 같음). 모임 정보가 없는 옛 오늘 대진이면 null
+    groupName: "",
+    entries: null,          // 오늘 명단 [{name, gender, grade, arrival, leave, xa, xl, absent, guest, join, day}]. null = 아직 시작 안 함 (newEntry 참고)
     settings: null,         // 마지막으로 확인한 올바른 설정 {date, start, end, minutes, courts, maxGames}
     replaySeed: "",         // "대진 번호로 다시 보기"로 들어온 번호
     fileSettings: null,     // 불러온 Excel의 '대진표 생성 기준' 값 (이 앱이 저장한 파일일 때)
     fileNotice: [],
+    fresh: true,            // 화면을 연 뒤 아직 시작하거나 모임을 바꾸지 않음 (표시하던 출석을 ②·③에서 이어서 열지)
+    draftLive: false,       // 임시 저장된 출석이 지금 이 화면의 오늘 명단에서 온 것인지 ([이어서]가 다시 읽지 않게)
     result: null,
     running: null,
     today: null,            // 오늘 대진 {format, savedAt, appVersion, date, settings, current, rounds} (저장소와 같은 내용, 저장이 안 되는 브라우저에서도 이 화면 동안은 씀)
@@ -84,10 +88,11 @@
   }
 
   // ── 화면 전환 ───────────────────────────────────────────
-  var VIEWS = ["home", "settings", "roster", "result", "rest"];
+  var VIEWS = ["home", "groups", "members", "settings", "roster", "result", "rest"];
   var currentView = "home";
 
   function show(view) {
+    if (currentView === "roster" && view !== "roster") closeAttCard();   // 카드를 닫을 때 하는 일(회원 명단에도 추가)을 빠뜨리지 않게
     currentView = view;
     VIEWS.forEach(function (v) { $("view-" + v).hidden = v !== view; });
     if (view === "result") { updateStale(); refreshResultButtons(); }
@@ -97,23 +102,27 @@
 
   // ── 진행 표시를 눌러 단계 이동 (8절) ─────────────────────
   function rosterStatus() {
-    var checks = validate(state.roster);
-    var n = 0, warn = 0;
-    checks.forEach(function (c) { if (!c.blank) n += 1; if (c.msgs.length) warn += 1; });
+    var warn = validate(state.entries || []).filter(function (m) { return m.length; }).length;
+    var n = validPlayers().length;
     return { n: n, warn: warn, ok: warn === 0 && n >= MIN_PLAYERS };
   }
 
   // 단계마다 누를 수 없으면 그 이유, 누를 수 있으면 ""
   function stepLock(step) {
     if (state.running) return "대진을 찾는 중입니다. 끝나거나 [멈추기]를 누른 뒤 옮길 수 있습니다";
-    if (step === "roster" && readSettings().errors.length) return "① 설정을 먼저 마쳐 주세요 (" + readSettings().errors[0] + ")";
-    if (step === "result" && !state.result) return "아직 만든 대진표가 없습니다. ② 명단에서 [대진 만들기]를 눌러 주세요";
+    if (step === "home") return "";                    // ①은 언제든 (개정 16)
+    if (!state.entries && !Store.current() && step !== "result") return "먼저 모임을 만드세요";
+    if (step === "roster" && waitingDraft()) return "";
+    if (step === "roster" && readSettings().errors.length) return "② 설정을 먼저 마쳐 주세요 (" + readSettings().errors[0] + ")";
+    if (step === "result" && !state.result) return "아직 만든 대진표가 없습니다. ③ 명단에서 [대진 만들기]를 눌러 주세요";
     return "";
   }
 
   function refreshSteps() {
     $("step-msg").textContent = "";
-    var idx = VIEWS.indexOf(currentView === "rest" ? "result" : currentView);   // 진행 중 변경은 ③ 결과 위에 겹친 화면
+    // 모임 관리·회원 명단은 ① 안의 화면, 진행 중 변경은 ④ 결과 위에 겹친 화면
+    var idx = VIEWS.indexOf(currentView === "rest" ? "result" : currentView === "groups" || currentView === "members" ? "home" : currentView);
+    $("roster-home").disabled = !!state.running;       // 찾는 중에는 ①로 갈 수 없다 (안내 글은 화면 맨 위라 아래 버튼에서는 안 보임)
     document.querySelectorAll(".steps [data-step]").forEach(function (b) {
       var step = b.getAttribute("data-step");
       var i = VIEWS.indexOf(step);
@@ -129,8 +138,13 @@
   function goStep(step) {
     var why = stepLock(step);
     if (why) { $("step-msg").textContent = why; return; }
-    if (step === currentView) return;
+    if (step === currentView) { $("step-msg").textContent = ""; return; }   // 앞서 막힌 단계의 안내 글은 지운다
     if (currentView === "rest" && state.running) return;
+    if (step === "home") { goHome(); return; }         // 아무것도 지우지 않는다. 다시 ②·③·④를 누르면 이어진다
+    if (!state.entries && step !== "result") {         // ①에서 단계를 바로 누름 = 표시하던 출석이 있으면 이어서, 없으면 새 대진표
+      if (waitingDraft()) { continueDraft(step === "settings"); return; }
+      if (!startNew("")) return;
+    }
     if (step === "settings") enterSettings();
     else if (step === "roster") enterRoster();
     else if (step === "result") show("result");
@@ -139,7 +153,8 @@
   // ── 결과가 지금 명단·설정과 맞는지 (8절) ─────────────────
   function snapshot(roster, s, seed) {
     return JSON.stringify({
-      roster: roster.map(function (p) { return [p.name, p.gender, p.grade, p.arrival, p.leave]; }),
+      // 시작 = 정시, 종료 = 끝까지는 빈 값과 같은 것으로 본다 (재편성 결과의 "21:30"과 카드의 [끝까지])
+      roster: roster.map(function (p) { return [p.name, p.gender, p.grade, p.arrival === s.start ? "" : p.arrival, p.leave === s.end ? "" : p.leave]; }),
       settings: [s.date, s.start, s.end, s.minutes, s.courts, s.maxGames, seed]
     });
   }
@@ -158,7 +173,7 @@
     return window.confirm(STALE_MSG + "\n\n이전 결과로 " + what + "할까요?");
   }
 
-  // ── ① 설정 (5절) ───────────────────────────────────────
+  // ── ② 설정 (5절) ───────────────────────────────────────
   function fillSettingsInputs(s) {
     $("set-date").value = s.date;
     $("set-start").value = s.start;
@@ -208,9 +223,23 @@
     var box = $("settings-notice");
     clear(box);
     var lines = [];
-    if (state.replaySeed) lines.push("대진 번호 " + state.replaySeed + "로 다시 봅니다. 그날의 설정을 확인하고, 다음 화면에서 명단을 넣어 주세요.");
+    if (state.replaySeed) lines.push("대진 번호 " + state.replaySeed + "로 다시 봅니다. 그날의 설정을 확인하고, 다음 화면에서 그날 온 사람과 시각을 맞춰 주세요.");
+    lines = lines.concat(state.fileNotice || []);
     lines.forEach(function (t) { box.appendChild(el("p", { text: t })); });
     box.hidden = lines.length === 0;
+  }
+
+  // 경기 방식 (5절 개정 15): 친선 개인전만 고를 수 있고 나머지는 흐리게. 눌러도 안내만 보이고 선택은 그대로
+  function renderModes() {
+    var box = $("set-mode");
+    clear(box);
+    [[Store.MODE, Store.MODE_LABEL], ["friendly-team", "친선 — 팀전(2~4팀)"], ["league", "리그"], ["tournament", "토너먼트"]].forEach(function (x) {
+      var on = x[0] === Store.MODE;
+      var b = el("button", { type: "button", class: "choice " + (on ? "on" : "soon"), "data-value": x[0], "aria-pressed": on ? "true" : "false", text: x[1] });
+      if (!on) b.setAttribute("aria-disabled", "true");
+      b.addEventListener("click", function () { $("mode-msg").textContent = on ? "" : "준비 중입니다. 지금은 친선 — 개인전만 만들 수 있습니다"; });
+      box.appendChild(b);
+    });
   }
 
   function refreshSettings() {
@@ -236,7 +265,7 @@
     refreshSteps();
   }
 
-  // ── ② 명단: 정리와 확인 (4절) ────────────────────────────
+  // ── ③ 명단: 정리와 확인 (4절) ────────────────────────────
   function normalize(p) {
     var name = String(p.name == null ? "" : p.name).trim();
     var gender = String(p.gender == null ? "" : p.gender).trim();
@@ -249,8 +278,9 @@
 
   function isBlank(p) { return !p.name && !p.gender && !p.grade; }
 
+  // 대진을 만들 사람 = 오늘 명단에서 참가인 사람만. 생성 코드에 넘기는 명단은 여기 한 곳에서 만든다
   function validPlayers() {
-    return state.roster.map(normalize).filter(function (p) { return !isBlank(p); });
+    return (state.entries || []).filter(function (e) { return !e.absent; }).map(normalize);
   }
 
   function goodSettings() {
@@ -258,14 +288,14 @@
     return rs.errors.length ? null : rs.s;
   }
 
-  // 빈 줄은 빼고, 각 줄의 ⚠ 내용을 돌려준다
-  function validate(roster) {
-    var rows = roster.map(normalize);
-    var counts = {};
+  // 사람마다 ⚠ 내용의 목록. 불참인 사람은 세지 않는다 (이름 중복은 불참인 회원과도 견줌)
+  function validate(entries) {
+    var counts = Object.create(null);
+    var rows = entries.map(normalize);
     rows.forEach(function (p) { if (p.name) counts[p.name] = (counts[p.name] || 0) + 1; });
     var s = goodSettings();
-    return rows.map(function (p) {
-      if (isBlank(p)) return { blank: true, msgs: [] };
+    return rows.map(function (p, i) {
+      if (entries[i].absent) return [];
       var msgs = [];
       if (!p.name) msgs.push("이름을 넣어 주세요");
       else if (counts[p.name] > 1) msgs.push("같은 이름이 있습니다. " + p.name + "(1)처럼 구분해 주세요");
@@ -278,116 +308,373 @@
       if (badA) msgs.push(TIME_FORMAT_MSG.arrival);
       if (badL) msgs.push(TIME_FORMAT_MSG.leave);
       if (!badA && !badL && s && Scheduler.intervals([p], s).people[0].m <= 0) msgs.push(NO_SLOT_MSG);   // 4.1 참여 구간 확인
-      return { blank: false, msgs: msgs };
+      return msgs;
     });
   }
 
-  function choiceSelect(values, current, onChange) {
-    var sel = el("select");
-    sel.appendChild(el("option", { value: "", text: "고르기" }));
-    values.forEach(function (v) { sel.appendChild(el("option", { value: v, text: v })); });
-    if (current && values.indexOf(current) < 0) {
-      // 정해진 값이 아닌 표기는 추측하지 않고 그대로 보여 준다
-      sel.appendChild(el("option", { value: current, text: current + " ⚠" }));
-    }
-    sel.value = current || "";
-    sel.addEventListener("change", function () { onChange(sel.value); });
-    return sel;
+  // ── ③ 오늘 명단 (4.0.4): 사람 목록 ─────────────────────────
+  /*
+   * absent 불참 / guest 게스트(그날만) / join "회원 명단에도 추가" / day 성별·급수가 회원 명단과 다른 그날 값 / xa·xl Excel에서 온 시각.
+   * 불참으로 해도 고른 시각은 남겨 둔다 — 다시 누르면 되살아난다 (Q8)
+   */
+  function newEntry(p, more) {
+    return Object.assign({ name: p.name, gender: p.gender, grade: p.grade, arrival: p.arrival || "", leave: p.leave || "", xa: false, xl: false,
+      absent: false, guest: false, join: false, day: false }, more || {});
   }
 
-  // 4.1 풀다운 항목: 참가 = 시작 + i × 경기 시간 (2시간 이내, 마지막 시간대까지), 퇴장 = 종료 − i × 경기 시간 (2시간 이내, 첫 시간대 끝까지)
-  function timeOptions(kind, s) {
-    var S = Scheduler.slots(s).S, st = Scheduler.parseHM(s.start), en = Scheduler.parseHM(s.end), d = s.minutes;
-    var out = [], i;
+  function sessionGroup() { return state.groupId ? Store.byId(state.groupId) : null; }
+
+  function membersByName(g) {
+    var m = Object.create(null);
+    if (g) g.members.forEach(function (x) { m[x.name] = x; });
+    return m;
+  }
+
+  function differs(e, m) { var p = normalize(e); return p.gender !== m.gender || p.grade !== m.grade; }
+
+  /*
+   * 대진의 명단(오늘 대진·재편성 결과·그날 Excel) → 오늘 명단. 명단에 있으면 참가, 회원인데 없으면 불참, 회원이 아니면 게스트.
+   * info: 그 대진의 모임 정보 (없으면 모임 표시가 없던 옛 대진 — 게스트를 가르지 않는다)
+   */
+  function entriesFrom(roster, info) {
+    var mem = membersByName(sessionGroup()), hasGroup = !!sessionGroup(), have = Object.create(null);
+    var out = roster.map(function (p) {
+      var m = !have[p.name] && mem[p.name];
+      have[p.name] = true;
+      var e = newEntry(p, { xa: !!p.xa, xl: !!p.xl, guest: hasGroup ? !m : !!info && info.guests.indexOf(p.name) >= 0 });
+      if (m) e.day = differs(e, m);
+      return e;
+    });
+    Object.keys(mem).forEach(function (n) { if (!have[n]) out.push(newEntry(mem[n], { absent: true })); });
+    return out;
+  }
+
+  /*
+   * 회원 명단 관리에서 고친 것을 오늘 명단에 맞춘다. 이미 만든 대진이 있으면 참가한 사람은 그대로 두고(그날 값) 새 회원은 불참으로 넣는다 —
+   * 회원 명단을 고쳤다고 진행 중인 대진이 낡은 결과가 되지 않게
+   */
+  function syncEntries() {
+    var g = sessionGroup();
+    if (!g || !state.entries) return;
+    var mem = membersByName(g), have = Object.create(null), made = !!state.result;
+    state.entries = state.entries.filter(function (e) {
+      if (e.guest) return true;
+      var m = mem[e.name];
+      if (!m) return made && !e.absent;
+      have[e.name] = true;
+      if (!e.day && differs(e, m)) {
+        if (made && !e.absent) e.day = true;
+        else { e.gender = m.gender; e.grade = m.grade; }
+      }
+      return true;
+    });
+    state.entries.forEach(function (e) {
+      if (!e.guest || !mem[e.name] || have[e.name]) return;
+      e.guest = false; e.join = false; e.day = differs(e, mem[e.name]);      // 게스트로 넣은 사람을 회원 명단에서 추가함
+      have[e.name] = true;
+    });
+    g.members.forEach(function (m) { if (!have[m.name]) state.entries.push(newEntry(m, { absent: made })); });
+  }
+
+  // 대진에 함께 저장할 모임 정보 (plan_w2_1 3.3)
+  function infoNow() {
+    if (!state.groupId) return null;
+    var names = function (f) { return state.entries.filter(f).map(function (e) { return normalize(e).name; }).sort(cmpName); };
+    return { groupId: state.groupId, groupName: state.groupName, mode: Store.MODE, absent: names(function (e) { return e.absent; }), guests: names(function (e) { return e.guest && !e.absent; }) };
+  }
+
+  // 표시하던 출석을 임시로 저장 (Q9). 만든 대진과 같은 상태로 돌아왔으면 둘 필요가 없다
+  function touchDraft() {
+    if (!state.groupId) return;
+    if (state.result && !isStale()) { dropDraft(); return; }
+    state.draftLive = Store.saveDraft({ date: todayStr(), groupId: state.groupId, entries: state.entries, settings: state.settings, seed: $("set-seed").value.trim() });
+  }
+
+  function dropDraft() { Store.clearDraft(); state.draftLive = false; }
+
+  // 화면을 막 열었을 때 지금 모임의 표시하던 출석. 모임을 바꾼 뒤에는 새로 시작한다 (개정 16)
+  function waitingDraft() {
+    if (state.entries || !state.fresh || !Store.current()) return null;
+    var d = Store.loadDraft(todayStr());
+    return d && d.groupId === Store.current().id ? d : null;
+  }
+
+  // "회원 명단에도 추가"를 켠 게스트를 회원으로 저장. ⚠가 있으면 하지 않는다
+  function joinGuests() {
+    var g = sessionGroup();
+    if (!g || !state.entries) return;
+    var checks = validate(state.entries);
+    state.entries.forEach(function (e, i) {
+      if (!e.guest || !e.join || checks[i].length) return;
+      if (report(Store.addMember(g.id, normalize(e)))) { e.guest = false; e.join = false; }
+    });
+  }
+
+  // ── ③ 화면: 이름 버튼과 사람 카드 ─────────────────────────
+  // nodes: [{e, b, name, when}] 이름 버튼 (가나다순), open: 카드가 열린 사람, card: 카드 상자, time: 시각 입력을 켰는지
+  var att = { nodes: [], open: null, card: null, time: false };
+
+  function enterRoster() {
+    if (!state.entries && !startNew("")) return;
+    if (readSettings().errors.length) { enterSettings(); return; }
+    closeAttCard();
+    syncEntries();
+    att.time = false;
+    $("att-title").textContent = state.groupName ? "모임: " + state.groupName : "";
+    renderAtt();
+    renderReplayNotice();
+    $("run-status").hidden = !state.running;
+    show("roster");
+  }
+
+  function paintTimeMode() {
+    var b = $("att-time");
+    b.classList.toggle("on", att.time);
+    b.setAttribute("aria-pressed", att.time ? "true" : "false");
+    b.textContent = att.time ? "시각 입력 ●" : "시각 입력 ○";
+    $("att-help").textContent = att.time ? "이름을 누르면 시각 카드가 열립니다" : "이름을 누르면 참가 ↔ 불참";
+  }
+
+  function renderAtt() {
+    var box = $("att-names");
+    clear(box);
+    att.nodes = state.entries.slice().sort(function (a, b) {   // 이름을 아직 안 넣은 게스트는 맨 뒤
+      var x = normalize(a).name, y = normalize(b).name;
+      return (x ? 0 : 1) - (y ? 0 : 1) || cmpName(x, y);
+    }).map(function (e) {
+      var name = el("span", { class: "att-name" }), when = el("span", { class: "att-when" });
+      var b = el("button", { type: "button", class: "att" }, [name, when]);
+      b.addEventListener("click", function () { tapName(e); });
+      box.appendChild(b);
+      return { e: e, b: b, name: name, when: when };
+    });
+    if (!att.nodes.length) box.appendChild(el("p", { class: "hint att-empty", text: "회원이 없습니다. ① 모임의 [회원 명단 관리]에서 넣거나 [＋ 게스트]로 넣어 주세요." }));
+    paintTimeMode();
+    refreshAtt();
+    if (att.open) { drawCard(); placeCard(); }
+  }
+
+  function buttonOf(e) { var n = att.nodes.filter(function (x) { return x.e === e; })[0]; return n ? n.b : null; }
+
+  // 정시·끝까지이면 "" (시작·종료 시각과 같은 값도)
+  function pickedTime(kind, e, s) { var v = normalize(e)[kind]; return v === (kind === "arrival" ? s.start : s.end) ? "" : v; }
+
+  function paintName(n, warned, s) {
+    var e = n.e, a = pickedTime("arrival", e, s), l = pickedTime("leave", e, s), nm = normalize(e).name || "(이름)";
+    var when = a || l ? a + "–" + l : "";
+    n.name.textContent = nm;
+    n.when.textContent = when;
+    n.b.className = "att" + (e.absent ? " off" : when ? " shift" : "") + (e.guest ? " guest" : "") + (warned ? " warned" : "") + (att.open === e ? " open" : "");
+    n.b.setAttribute("data-name", normalize(e).name);
+    n.b.setAttribute("aria-pressed", e.absent ? "false" : "true");
+    n.b.setAttribute("aria-label", nm + (e.absent ? " 불참" : " 참가") + (when && !e.absent ? " " + when : "") + (e.guest ? " 게스트" : "") + (warned ? " 확인 필요" : ""));
+  }
+
+  // 이름 버튼 누름. 게스트는 언제나 카드를 연다(고치거나 지우려고 누르므로)
+  function tapName(e) {
+    if (state.running) return;
+    holdPos(function () { return buttonOf(e); }, function () {
+      var same = att.open === e;
+      closeAttCard();
+      if (att.time || e.guest) { if (!same) openAttCard(e); }
+      else { e.absent = !e.absent; touchDraft(); }
+      refreshAtt();
+      var b = buttonOf(e);
+      if (b) focusNoScroll(b);
+    });
+  }
+
+  function openAttCard(e) {
+    att.open = e;
+    att.card = el("div", { class: "rest-card", id: "att-card" });
+    drawCard();
+    placeCard();
+  }
+
+  /*
+   * 카드는 누른 이름이 있는 줄의 바로 아래에 (위쪽 내용의 높이가 바뀌지 않게).
+   * 휴대폰은 글자 칸을 누르면 키보드가 올라오며 resize가 일어난다. 그때 카드를 떼었다 붙이면 초점이 풀려 키보드가 바로 닫힌다(W2-1 B5) —
+   * 그래서 자리는 떼지 않고 열 수로 계산하고, 이미 그 자리이거나 카드 안에서 글자를 치는 중이면 건드리지 않는다
+   */
+  function placeCard() {
+    if (!att.open || !att.card) return;
+    var i = att.nodes.map(function (n) { return n.e; }).indexOf(att.open);
+    if (i < 0) return;
+    var placed = !!att.card.parentNode;
+    if (placed && typingInCard()) return;
+    var box = $("att-names"), cols = window.getComputedStyle(box).gridTemplateColumns.split(" ").length;
+    var last = att.nodes[Math.min(att.nodes.length, (Math.floor(i / cols) + 1) * cols) - 1].b;
+    if (placed && last.nextSibling === att.card) return;
+    box.insertBefore(att.card, last.nextSibling);
+  }
+
+  // 키보드가 올라와 치고 있는 이름 칸이 가려졌으면 보이는 만큼만 움직인다 (브라우저가 이미 옮겼으면 그대로)
+  function showTyping() {
+    if (!att.card || !typingInCard()) return;
+    var r = document.activeElement.getBoundingClientRect();
+    var over = r.top < 8 ? r.top - 8 : Math.max(0, r.bottom + 8 - window.innerHeight);   // 끝에 딱 붙지 않게 8px
+    if (over) window.scrollBy(0, over);
+  }
+
+  function typingInCard() {
+    var a = document.activeElement;
+    return !!a && a.tagName === "INPUT" && a.type === "text" && att.card.contains(a);
+  }
+
+  // 카드 닫기: 아무것도 안 넣은 게스트는 지우고, "회원 명단에도 추가"를 켠 게스트는 회원으로 저장한다
+  function closeAttCard() {
+    var e = att.open;
+    if (!e) return;
+    if (att.card && att.card.parentNode) att.card.parentNode.removeChild(att.card);
+    att.open = null;
+    att.card = null;
+    if (!e.guest || !state.entries) return;
+    if (isBlank(normalize(e))) state.entries.splice(state.entries.indexOf(e), 1);
+    else joinGuests();
+    touchDraft();
+    renderAtt();          // 이름이 바뀌었을 수 있으므로 가나다순으로 다시
+  }
+
+  function addGuest() {
+    if (state.running) return;
+    holdPos(function () { return null; }, function () {
+      closeAttCard();
+      var e = newEntry({ name: "", gender: "", grade: "" }, { guest: true });
+      state.entries.push(e);
+      renderAtt();
+      openAttCard(e);
+      refreshAtt();
+    });
+    var card = att.card, r = card.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > window.innerHeight) card.scrollIntoView({ block: "nearest" });
+    focusNoScroll(card.querySelector("input"));
+  }
+
+  /*
+   * 4.1 시각 버튼: 참가 = 시작 + i × 경기 시간 (2시간 이내, 마지막 시간대까지), 퇴장 = 종료 − i × 경기 시간 (2시간 이내, 첫 시간대 끝까지). 이른 시각부터.
+   * 지금 값이 항목에 없으면 버리거나 반올림하지 않고 끝에 "(Excel 값)"·"(이전 값)"으로 덧붙인다
+   */
+  function timeOptions(kind, s, e) {
+    var S = Scheduler.slots(s).S, st = Scheduler.parseHM(s.start), en = Scheduler.parseHM(s.end), d = s.minutes, out = [], i;
     if (kind === "arrival") {
-      out.push({ value: "", text: s.start + "(정시)" });
+      out.push({ value: "", text: s.start + " 정시" });
       for (i = 1; i * d <= PICK_WINDOW_MIN && i < S; i++) out.push({ value: Scheduler.fmtHM(st + i * d), text: Scheduler.fmtHM(st + i * d) });
     } else {
-      out.push({ value: "", text: s.end + "(끝까지)" });
-      for (i = 1; i * d <= PICK_WINDOW_MIN && en - i * d >= st + d; i++) out.push({ value: Scheduler.fmtHM(en - i * d), text: Scheduler.fmtHM(en - i * d) });
+      out.push({ value: "", text: s.end + " 끝까지" });
+      for (i = 1; i * d <= PICK_WINDOW_MIN && en - i * d >= st + d; i++) out.unshift({ value: Scheduler.fmtHM(en - i * d), text: Scheduler.fmtHM(en - i * d) });
+    }
+    var v = pickedTime(kind, e, s);
+    if (v && !out.some(function (o) { return o.value === v; })) {
+      out.push({ value: v, text: Scheduler.parseHM(v) === null ? v + " ⚠" : v + ((kind === "arrival" ? e.xa : e.xl) ? " (Excel 값)" : " (이전 값)") });
     }
     return out;
   }
 
-  // 참가·퇴장 시각 선택 상자. 항목에 없는 값은 버리거나 반올림하지 않고 끝에 덧붙여 선택해 둔다 (4.1)
-  function timeSelect(kind, p, s, rowNo) {
-    var sel = el("select", { class: "time", "aria-label": rowNo + "번째 줄 " + (kind === "arrival" ? "참가" : "퇴장") + " 시각" });
-    var opts = timeOptions(kind, s);
-    var v = p[kind] || "";
-    var dflt = kind === "arrival" ? s.start : s.end;
-    opts.forEach(function (o) { sel.appendChild(el("option", { value: o.value, text: o.text })); });
-    var cur = v;
-    if (v === "" || v === dflt) cur = "";
-    else if (!opts.some(function (o) { return o.value === v; })) {
-      var label = Scheduler.parseHM(v) === null ? v + " ⚠" : v + ((kind === "arrival" ? p.xa : p.xl) ? " (Excel 값)" : " (이전 값)");
-      sel.appendChild(el("option", { value: v, text: label }));
+  // 사람 카드 (모양은 진행 중 변경의 카드와 같고, 규칙이 달라 따로 만든다 — plan_w2_1 2.2)
+  function drawCard() {
+    var card = att.card, e = att.open, s = goodSettings() || defaultSettings(), g = sessionGroup();
+    clear(card);
+
+    // 카드 안의 버튼을 누른 뒤: 다시 그리고 누른 버튼에 초점을 돌려준다 (화면 위치 그대로)
+    function changed(sel) {
+      holdPos(function () { return att.card && att.card.querySelector(sel); }, function () {
+        touchDraft();
+        drawCard();
+        refreshAtt();
+        placeCard();
+        var b = att.card.querySelector(sel);
+        if (b) focusNoScroll(b);
+      });
     }
-    sel.value = cur;
-    sel.addEventListener("change", function () {
-      p[kind] = sel.value;
-      if (kind === "arrival") p.xa = false; else p.xl = false;
-      refreshRosterChecks();
+    function row(label, key, opts, value, onPick) {
+      var c = choiceButtons(opts, value, function (v) { onPick(v); changed('[data-row="' + key + '"] button[data-value="' + v + '"]'); }, label);
+      c.setAttribute("data-row", key);
+      card.appendChild(el("div", { class: "card-row" }, [el("span", { class: "card-label", text: label }), c]));
+    }
+
+    var p = normalize(e), locked = !e.guest && !e.day;
+    var head = el("p", { class: "card-head" });
+    if (e.guest) {
+      var inp = el("input", { type: "text", placeholder: "이름", "aria-label": "게스트 이름" });
+      inp.value = e.name;
+      inp.addEventListener("input", function () {
+        holdPos(function () { return inp; }, function () { e.name = inp.value; touchDraft(); refreshAtt(); placeCardIfMoved(); });
+      });
+      head.appendChild(inp);
+      head.appendChild(document.createTextNode(" · 게스트"));
+    } else {
+      head.textContent = p.name;
+    }
+    card.appendChild(head);
+    row("성별", "gender", GENDERS.map(function (x) { return { value: x, text: x, disabled: locked }; }), p.gender, function (v) { e.gender = v; });
+    row("급수", "grade", GRADES.map(function (x) { return { value: x, text: x, disabled: locked }; }), p.grade, function (v) { e.grade = v; });
+    if (locked) card.appendChild(el("p", { class: "card-lock", text: g ? "성별·급수는 회원 명단 관리에서 고침" : "성별·급수는 바꿀 수 없음" }));
+    else if (e.day) card.appendChild(el("p", { class: "card-lock", text: "성별·급수는 그날 값 (회원 명단과 다름, 회원 명단은 바뀌지 않음)" }));
+
+    var a = pickedTime("arrival", e, s), l = pickedTime("leave", e, s);
+    var am = Scheduler.parseHM(a || s.start), lm = Scheduler.parseHM(l || s.end);
+    row("참가", "arrival", timeOptions("arrival", s, e).map(function (o) { var m = Scheduler.parseHM(o.value || s.start); o.disabled = e.absent || (o.value !== a && lm !== null && m !== null && m >= lm); return o; }),
+      a, function (v) { e.arrival = v; if (v !== a) e.xa = false; });
+    row("퇴장", "leave", timeOptions("leave", s, e).map(function (o) { var m = Scheduler.parseHM(o.value || s.end); o.disabled = e.absent || (o.value !== l && am !== null && m !== null && m <= am); return o; }),
+      l, function (v) { e.leave = v; if (v !== l) e.xl = false; });
+
+    if (!e.guest) {
+      var ab = el("button", { type: "button", class: "choice" + (e.absent ? " on" : ""), "data-key": "absent", "aria-pressed": e.absent ? "true" : "false", text: "불참" });
+      ab.addEventListener("click", function () { e.absent = !e.absent; changed('[data-key="absent"]'); });
+      card.appendChild(el("div", { class: "card-row" }, [ab]));
+    } else if (g) {
+      var ck = el("input", { type: "checkbox", "data-key": "join" });
+      ck.checked = e.join;
+      ck.addEventListener("change", function () { e.join = ck.checked; touchDraft(); });
+      card.appendChild(el("label", { class: "check-line" }, [ck, "회원 명단에도 추가 (카드를 닫을 때 저장)"]));
+    }
+    card.appendChild(el("div", { id: "att-card-warn" }));
+
+    var undo = el("button", { type: "button", "data-key": "undo", text: e.guest ? "게스트 지우기" : "원래대로" });
+    undo.addEventListener("click", function () {
+      if (e.guest) {
+        keepScroll(function () {
+          state.entries.splice(state.entries.indexOf(e), 1);
+          att.open = null; att.card = null;
+          touchDraft();
+          renderAtt();
+        });
+        return;
+      }
+      e.absent = false; e.arrival = ""; e.leave = ""; e.xa = e.xl = false;
+      changed('[data-key="undo"]');
     });
-    return sel;
+    var close = el("button", { type: "button", "data-key": "close", text: "닫기" });
+    close.addEventListener("click", function () {
+      holdPos(function () { return buttonOf(e); }, function () { closeAttCard(); refreshAtt(); var b = buttonOf(e); if (b) focusNoScroll(b); });
+    });
+    card.appendChild(el("div", { class: "card-actions" }, [undo, close]));
   }
 
-  function enterRoster() {
-    if (readSettings().errors.length) { enterSettings(); return; }
-    renderRoster();
-    renderReplayNotice();
-    $("run-status").hidden = true;
-    show("roster");
-  }
+  // 이름을 치는 동안에는 카드를 옮기지 않는다(옮기면 키보드가 닫힘). 버튼이 다른 줄로 가는 일은 칸 크기가 고정이라 없다
+  function placeCardIfMoved() { if (!att.card.parentNode) placeCard(); }
 
-  function renderRoster() {
-    var body = $("roster-body");
-    clear(body);
-    var s = goodSettings() || defaultSettings();
-    state.roster.forEach(function (p, i) {
-      var tr = el("tr");
-      tr.appendChild(el("td", { class: "num", text: String(i + 1) }));
-      var name = el("input", { type: "text", placeholder: "이름" });
-      name.value = p.name || "";
-      name.addEventListener("input", function () { p.name = name.value; refreshRosterChecks(); });
-      tr.appendChild(el("td", null, [name]));
-      var np = normalize(p);
-      tr.appendChild(el("td", null, [choiceSelect(GENDERS, np.gender, function (v) { p.gender = v; refreshRosterChecks(); })]));
-      tr.appendChild(el("td", null, [choiceSelect(GRADES, np.grade, function (v) { p.grade = v; refreshRosterChecks(); })]));
-      tr.appendChild(el("td", null, [timeSelect("arrival", p, s, i + 1)]));
-      tr.appendChild(el("td", null, [timeSelect("leave", p, s, i + 1)]));
-      tr.appendChild(el("td", { class: "warn" }));
-      var del = el("button", { type: "button", class: "subtle", text: "삭제", "aria-label": (i + 1) + "번째 줄 삭제" });
-      del.addEventListener("click", function () { state.roster.splice(i, 1); renderRoster(); });
-      tr.appendChild(el("td", null, [del]));
-      body.appendChild(tr);
+  // 버튼 모양·요약·⚠·막는 이유·예상 정보를 다시 (버튼은 새로 만들지 않는다)
+  function refreshAtt() {
+    if (!state.entries) return;
+    var checks = validate(state.entries), s = goodSettings() || defaultSettings();
+    att.nodes.forEach(function (n) { paintName(n, checks[state.entries.indexOf(n.e)].length > 0, s); });
+    var warnCount = checks.filter(function (m) { return m.length; }).length;
+    var players = validPlayers();
+    renderSummary(players, s);
+    var wb = $("att-warn");
+    clear(wb);
+    state.entries.forEach(function (e, i) {
+      if (checks[i].length) wb.appendChild(el("p", { class: "error", text: "⚠ " + (normalize(e).name || "(이름 없음)") + ": " + checks[i].join(" / ") }));
     });
-    refreshRosterChecks();
-  }
-
-  function refreshRosterChecks() {
-    var checks = validate(state.roster);
-    var trs = $("roster-body").children;
-    var warnCount = 0;
-    checks.forEach(function (c, i) {
-      var tr = trs[i];
-      if (!tr) return;
-      var cell = tr.children[6];
-      cell.textContent = c.msgs.length ? "⚠ " + c.msgs.join(" / ") : (c.blank ? "(빈 줄)" : "");
-      warnCount += c.msgs.length ? 1 : 0;
-      var msgs = c.msgs.join(" ");
-      tr.children[1].firstChild.classList.toggle("bad", /이름/.test(msgs));
-      tr.children[2].firstChild.classList.toggle("bad", /성별/.test(msgs));
-      tr.children[3].firstChild.classList.toggle("bad", /급수/.test(msgs));
-      tr.children[4].firstChild.classList.toggle("bad", /참가/.test(msgs));
-      tr.children[5].firstChild.classList.toggle("bad", /퇴장/.test(msgs));
-    });
-
-    var players = state.roster.map(normalize).filter(function (p, i) { return !checks[i].blank; });
-    renderSummary(players, warnCount);
-
+    var cw = $("att-card-warn");
+    if (cw && att.open) {
+      clear(cw);
+      checks[state.entries.indexOf(att.open)].forEach(function (m) { cw.appendChild(el("p", { class: "error", text: "⚠ " + m })); });
+    }
     var reasons = [];
-    if (warnCount > 0) reasons.push("⚠ 표시가 " + warnCount + "줄 있습니다. 고친 뒤 대진을 만들 수 있습니다.");
-    if (players.length < MIN_PLAYERS) reasons.push("8명 이상이어야 합니다 (지금 " + players.length + "명).");
+    if (warnCount > 0) reasons.push("⚠ 표시가 " + warnCount + "명 있습니다. 고친 뒤 대진을 만들 수 있습니다.");
+    if (players.length < MIN_PLAYERS) reasons.push("8명 이상이어야 합니다 (지금 " + players.length + "명)");
     var seed = $("set-seed").value.trim();
     if (seed && !/^\d{6}$/.test(seed)) reasons.push("대진 번호는 6자리 숫자입니다 (비우면 새 번호).");
     $("roster-run").disabled = reasons.length > 0 || !!state.running;
@@ -396,21 +683,16 @@
     refreshSteps();
   }
 
-  function renderSummary(players, warnCount) {
-    var box = $("roster-summary");
-    clear(box);
+  function renderSummary(players, s) {
     var men = players.filter(function (p) { return p.gender === "남"; }).length;
     var women = players.filter(function (p) { return p.gender === "여"; }).length;
-    var s = goodSettings();
     var late = 0, early = 0;
-    if (s) {
-      var ok = players.filter(function (p) { return (!p.arrival || Scheduler.parseHM(p.arrival) !== null) && (!p.leave || Scheduler.parseHM(p.leave) !== null); });
-      Scheduler.intervals(ok, s).people.forEach(function (x) { if (x.late) late++; if (x.early) early++; });
-    }
-    box.appendChild(el("p", null, [
-      el("b", { text: "인원 " + players.length + "명" }),
-      " · 남 " + men + " / 여 " + women + " · 늦게 오는 사람 " + late + "명 · 일찍 가는 사람 " + early + "명" + (warnCount ? " · ⚠ " + warnCount + "줄" : "")
-    ]));
+    var ok = players.filter(function (p) { return (!p.arrival || Scheduler.parseHM(p.arrival) !== null) && (!p.leave || Scheduler.parseHM(p.leave) !== null); });
+    Scheduler.intervals(ok, s).people.forEach(function (x) { if (x.late) late++; if (x.early) early++; });
+    $("att-sum").textContent = "참가 " + players.length + "명 · 불참 " + (state.entries.length - players.length) + " · 늦게 " + late + " · 일찍 " + early +
+      " · 게스트 " + state.entries.filter(function (e) { return e.guest && !e.absent; }).length + " · 남 " + men + " · 여 " + women;
+    var box = $("roster-summary");
+    clear(box);
     var t = el("table");
     var head = el("tr", null, [el("th", { text: "급수" })]);
     var rowM = el("tr", null, [el("th", { text: "남" })]);
@@ -447,7 +729,7 @@
     return out;
   }
 
-  // 5.1 ② 명단 화면의 예상 정보 (생성 전, 6.4–6.5 계산값)
+  // 5.1 ③ 명단 화면의 예상 정보 (생성 전, 6.4–6.5 계산값)
   function renderPreview(players) {
     var box = $("roster-preview");
     clear(box);
@@ -508,32 +790,6 @@
     box.appendChild(el("p", { class: "hint", text: "실제 대진이 이 값과 다르면 결과 화면에 그 이유를 보여 드립니다." }));
   }
 
-  // ── 지난 명단 + 설정 (3절: 이 기기 안에 하나만) ─────────────
-  function loadLast() {
-    try {
-      var raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return { ok: true, data: null };
-      var data = JSON.parse(raw);
-      if (!data || !Array.isArray(data.roster)) return { ok: true, data: null };
-      return { ok: true, data: data };
-    } catch (e) {
-      return { ok: false, data: null };
-    }
-  }
-
-  function saveLast(players, s) {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        savedAt: todayStr(),
-        roster: players.map(function (p) { return { name: p.name, gender: p.gender, grade: p.grade, arrival: p.arrival, leave: p.leave }; }),
-        settings: { start: s.start, end: s.end, minutes: s.minutes, courts: s.courts, maxGames: s.maxGames }
-      }));
-      return true;
-    } catch (e) {
-      return false;
-    }
-  }
-
   // ── 오늘 대진 (plan_w7.md 2.2: 이름으로 저장, 재편성 회차마다 직전 바탕을 함께) ─────
   function loadToday() {
     try {
@@ -570,33 +826,176 @@
 
   // 결과(state.result)를 저장할 수 있는 모양으로
   function currentOf(R) {
-    return { seed: R.seed, version: R.version, roster: plainRoster(R.roster), rows: plainRows(R.rows), meta: R.meta };
+    var c = { seed: R.seed, version: R.version, roster: plainRoster(R.roster), rows: plainRows(R.rows), meta: R.meta };
+    if (R.info) c.info = R.info;      // 개정 15: 모임·불참·게스트. 2.2.0 W7c2까지의 화면은 읽지 않는다(format은 1 그대로)
+    return c;
   }
 
+  // ── ① 모임 = 첫 화면 (8절 개정 15·16) ─────────────────────────────
   function renderHome() {
-    var td = loadToday();
-    var tb = $("home-today");
-    if (td && td.date === todayStr()) {
-      tb.hidden = false;
-      $("home-today-hint").hidden = false;
+    var g = Store.current(), st = Store.status();
+    $("home-group").hidden = !g;
+    Club.renderPicker(false);
+    $("home-empty").hidden = !!g;
+    $("home-new").disabled = !g;
+    $("home-members").disabled = !g;
+    $("home-members").textContent = "회원 명단 관리" + (g ? " (" + g.members.length + "명)" : "");
+    $("home-replay").disabled = !g;
+    $("home-replay-excel").disabled = !g;
+    var last = g ? null : Store.lastRoster();
+    $("home-from-last").hidden = !last;
+    if (last) $("home-from-last").textContent = "지난 명단으로 첫 모임 만들기 (" + last.members.length + "명" + (last.savedAt ? ", " + last.savedAt + " 저장" : "") + ")";
+
+    // 저장소 상태 (3.1)
+    var note = st === "blocked" ? "이 브라우저에서는 저장할 수 없어 모임을 만들 수 없습니다. 삼성 인터넷·Chrome의 보통 창으로 열어 주세요."
+      : st === "newer" ? "이 기기의 모임 자료는 더 새 버전의 앱이 만들었습니다. 화면을 새로 고쳐 주세요. 자료는 그대로 두었습니다."
+      : st === "stuck" ? "저장된 모임 자료를 읽지 못했습니다. 자료는 그대로 두었습니다. 다른 브라우저에서 백업 파일로 복원해 주세요."
+      : !g && Store.hasBroken() ? "저장된 모임 자료를 읽지 못해 따로 옮겨 두었습니다. [백업 파일에서 복원]을 눌러 되살려 주세요." : "";
+    $("home-store-notice").textContent = note;
+    $("home-store-notice").hidden = !note;
+    $("home-store-hint").textContent = "회원 명단은 이 휴대폰의 이 브라우저 안에만 있습니다. 늘 같은 브라우저로 여세요." +
+      (IN_KAKAO ? " 카톡 안의 명단은 삼성 인터넷·Chrome과 따로 저장됩니다." : "");
+    var hb = $("home-backup-hint"), hint = Club.backupHint(g, "home");
+    clear(hb);
+    if (hint) hb.appendChild(hint);
+
+    // 표시하던 출석 (Q9)
+    var dr = Store.loadDraft(todayStr());
+    $("home-draft").hidden = !dr;
+    if (dr) {
+      var off = dr.entries.filter(function (e) { return e.absent; }).length;
+      $("home-draft-text").textContent = "표시하던 출석이 있습니다 — " + Store.byId(dr.groupId).name + " (참가 " + (dr.entries.length - off) + " · 불참 " + off + ")";
+    }
+
+    var td = loadToday(), tb = $("home-today"), on = !!td && td.date === todayStr();
+    tb.hidden = !on;
+    $("home-today-hint").hidden = !on;
+    if (on) {
+      var info = td.current.info, tg = info && Store.byId(info.groupId);
+      tb.textContent = "오늘 대진 이어서" + (info ? " — " + (tg ? tg.name : info.groupName) : "");
       $("home-today-hint").textContent = "오늘 대진: 대진 번호 " + td.current.seed + " · " + td.current.roster.length + "명" +
         (td.rounds.length ? " · 진행 중 변경 " + td.rounds.length + "회" : "");
-    } else {
-      tb.hidden = true;
-      $("home-today-hint").hidden = true;
     }
-    var last = loadLast();
-    var btn = $("home-last");
-    if (!last.ok) {
-      btn.disabled = true;
-      $("home-last-hint").textContent = "이 브라우저에서는 기억할 수 없음 (지난 명단을 저장하지 못합니다).";
-    } else if (!last.data) {
-      btn.disabled = true;
-      $("home-last-hint").textContent = "아직 기억해 둔 명단이 없습니다.";
-    } else {
-      btn.disabled = false;
-      $("home-last-hint").textContent = "지난 명단: " + last.data.roster.length + "명 (" + last.data.savedAt + " 저장)" + (last.data.settings ? " · 지난 설정도 함께 불러옵니다" : "");
+  }
+
+  // 열린 카드를 먼저 닫는다 — "회원 명단에도 추가"를 켠 게스트가 ①의 회원 수에 들어가게
+  function goHome() { closeAttCard(); renderHome(); show("home"); }
+
+  // 표시한 것이 있는지 (모두 정시 그대로면 잃을 것이 없다)
+  function hasMarks(entries) { return entries.some(function (e) { return e.absent || e.guest || e.arrival || e.leave; }); }
+
+  /*
+   * 새로 시작하기 전에: 표시한 출석이나 이 화면의 대진이 있으면 무엇이 어떻게 되는지 알리고 묻는다 (개정 16, plan_w2_1b 4절).
+   * 임시 저장은 하나뿐이라 다른 모임에서 표시하던 출석도 센다. [확인]이면 임시 저장도 지운다(문구와 실제가 같게)
+   */
+  function okToRestart() {
+    var lines = [], d = Store.loadDraft(todayStr()), R = state.result;
+    if (d && hasMarks(d.entries)) {
+      var off = d.entries.filter(function (e) { return e.absent; }).length;
+      lines.push("표시하던 출석이 있습니다 — " + Store.byId(d.groupId).name + " (참가 " + (d.entries.length - off) + " · 불참 " + off + "). 새로 시작하면 지워집니다.");
     }
+    if (R) {
+      var td = loadToday(), back = !!td && td.date === todayStr() && td.current.seed === R.seed;
+      lines.push("만든 대진이 있습니다 — " + (state.groupName ? state.groupName + ", " : "") + "대진 번호 " + R.seed + ". 새로 시작하면 화면에서 사라집니다. " +
+        (back ? "새 대진을 만들기 전까지는 [오늘 대진 이어서]로 다시 열 수 있습니다."
+          : R.settings.date !== todayStr() ? "날짜가 오늘이 아니어서 [오늘 대진 이어서]로는 열 수 없습니다." : "이 기기에 저장되지 않아 [오늘 대진 이어서]로는 열 수 없습니다."));
+    }
+    if (lines.length && !window.confirm(lines.join("\n") + "\n\n새로 시작할까요?")) return false;
+    dropDraft();
+    return true;
+  }
+
+  // 화면의 오늘 명단·결과를 비운다 (모임이 섞이지 않게). 저장된 오늘 대진은 그대로
+  function resetSession() {
+    if (state.running) state.running.cancelled = true;
+    state.fresh = false; state.draftLive = false;
+    att.open = null; att.card = null; att.nodes = [];
+    state.groupId = null; state.groupName = ""; state.entries = null;
+    state.settings = null; state.result = null;
+    state.replaySeed = ""; state.fileSettings = null; state.fileNotice = [];
+    $("set-seed").value = "";
+  }
+
+  // 지금 모임으로 새로 시작: 회원 전원 정시, 그 모임의 마지막 설정, 날짜는 오늘 (4.0.4, Q11). 화면은 부르는 쪽에서
+  function startNew(seed) {
+    var g = Store.current();
+    if (!g) { goHome(); return false; }
+    resetSession();
+    state.groupId = g.id;
+    state.groupName = g.name;
+    state.entries = g.members.map(function (m) { return newEntry(m); });
+    useSettings(g.settings);
+    $("set-seed").value = seed || "";
+    return true;
+  }
+
+  function useSettings(x) {
+    var s = defaultSettings();
+    if (x) ["start", "end", "minutes", "courts", "maxGames"].forEach(function (k) { if (x[k] !== undefined) s[k] = x[k]; });
+    state.settings = s;
+    fillSettingsInputs(s);
+  }
+
+  /*
+   * [이어서]: 표시하던 출석으로 ③을 연다(toSettings면 ②). 그사이 바뀐 회원 명단은 enterRoster가 맞춘다.
+   * 그 출석이 지금 화면에 살아 있으면 다시 읽지 않는다 — 다시 읽으면 그 뒤에 바꾼 설정과 만든 대진이 사라진다
+   */
+  function continueDraft(toSettings) {
+    if (state.entries && state.draftLive) { if (toSettings) enterSettings(); else enterRoster(); return; }
+    var d = Store.loadDraft(todayStr());
+    if (!d) { renderHome(); return; }
+    if (!report(Store.select(d.groupId)) || !startNew("")) return;
+    state.entries = d.entries.map(function (e) { return newEntry(e, { xa: !!e.xa, xl: !!e.xl, absent: !!e.absent, guest: !!e.guest, join: !!e.join, day: !!e.day }); });
+    if (d.settings) useSettings(d.settings);
+    $("set-seed").value = /^\d{6}$/.test(d.seed || "") ? d.seed : "";
+    state.draftLive = true;
+    if (toSettings) enterSettings(); else enterRoster();
+  }
+
+  // 저장 결과를 알린다. 저장됐으면 true (저장하지 못한 것을 저장된 것처럼 보이지 않게)
+  function report(res) {
+    $("store-msg").hidden = res.ok;
+    if (!res.ok) {
+      $("store-msg-text").textContent = res.msg;
+      $("store-reload").hidden = res.reason !== "conflict";
+    }
+    return res.ok;
+  }
+
+  // [새로 읽기]: 다른 창에서 바뀐 모임 자료를 다시 읽는다
+  function reloadStore() {
+    Store.load();
+    $("store-msg").hidden = true;
+    if (state.groupId && !Store.byId(state.groupId)) { resetSession(); goHome(); return; }
+    if (currentView === "home") renderHome();
+    else if (currentView === "roster") { closeAttCard(); syncEntries(); renderAtt(); }
+    else Club.refresh(currentView);
+  }
+
+  // club.js에 건네는 도우미와 알림
+  function clubHost() {
+    return {
+      $: $, el: el, clear: clear, show: show, goHome: goHome, renderHome: renderHome, keepScroll: keepScroll, holdPos: holdPos, choiceButtons: choiceButtons,
+      readWorkbook: readWorkbook, sheetTable: sheetTable, findColumns: findColumns, colLetter: colLetter, download: download, report: report,
+      inKakao: IN_KAKAO, versionText: Scheduler.SCHEDULER_VERSION + " · 화면 " + UI_BUILD,
+      copyBox: function () {
+        var inp = el("input", { class: "kakao-url", readonly: "", "aria-label": "이 화면의 주소" }), msg = el("p", { class: "hint" }), b = el("button", { type: "button", text: "주소 복사" });
+        inp.value = $("kakao-url").value;
+        b.addEventListener("click", function () { copyUrl(inp, msg); });
+        return el("div", null, [el("div", { class: "row" }, [inp, b]), msg]);
+      },
+      onGroupChanged: function () { resetSession(); renderHome(); },
+      onRestored: function () { resetSession(); renderHome(); },
+      onGroupRenamed: function () { var g = sessionGroup(); if (g) { state.groupName = g.name; if (state.result && state.result.info) { state.result.info = Object.assign({}, state.result.info, { groupName: g.name }); renderResult(); } } },
+      onGroupRemoved: function (id) {
+        var td = loadToday();
+        if (td && td.current.info && td.current.info.groupId === id) { try { window.localStorage.removeItem(TODAY_KEY); } catch (e) { /* 이미 지울 수 없는 저장소 */ } }
+        state.today = null;
+        Store.loadDraft(todayStr());                 // 없어진 모임의 표시하던 출석은 여기서 버려진다
+        resetSession();
+        renderHome();
+      }
+    };
   }
 
   // ── Excel 불러오기 (4절) ─────────────────────────────────
@@ -633,90 +1032,84 @@
     return cellText(v).trim();
   }
 
-  var pendingSheet = null;   // 열을 고르는 동안 들고 있는 표 [[...], ...]
-  var pendingRaw = null;     // 같은 표의 셀 값 그대로 (시각 셀용)
-
-  function readExcel(file) {
-    $("excel-error").textContent = "";
-    $("column-picker").hidden = true;
-    if (typeof ExcelJS === "undefined") {
-      $("excel-error").textContent = "Excel 기능을 불러오지 못했습니다. lib 폴더가 index.html 옆에 있는지 확인해 주세요.";
-      return;
-    }
-    var reader = new FileReader();
-    reader.onerror = function () { $("excel-error").textContent = "파일을 읽지 못했습니다."; };
-    reader.onload = function () {
-      var wb = new ExcelJS.Workbook();
-      wb.xlsx.load(reader.result).then(function () {
-        var ws = wb.worksheets[0];
-        if (!ws) throw new Error("시트가 없습니다.");
-        var table = [], raw = [];
-        var width = ws.columnCount;
-        ws.eachRow({ includeEmpty: true }, function (row, r) {
-          var vals = [], raws = [];
-          for (var c = 1; c <= width; c++) {
-            var v = row.getCell(c).value;
-            vals.push(cellText(v).trim());
-            raws.push(v);
-          }
-          table[r - 1] = vals;
-          raw[r - 1] = raws;
-        });
-        for (var i = 0; i < table.length; i++) if (!table[i]) { table[i] = []; raw[i] = []; }
-        if (!table.length) throw new Error("빈 시트입니다.");
-        state.fileSettings = readFileSettings(wb);
-        pendingSheet = table;
-        pendingRaw = raw;
-        var header = table[0];
-        var found = {};
-        Object.keys(COLUMN_ALIASES).forEach(function (k) {
-          for (var j = 0; j < COLUMN_ALIASES[k].length; j++) {
-            var idx = header.indexOf(COLUMN_ALIASES[k][j]);
-            if (idx >= 0) { found[k] = idx; break; }
-          }
-        });
-        [["arrival", ARRIVAL_ALIASES], ["leave", LEAVE_ALIASES]].forEach(function (x) {
-          for (var a = 0; a < x[1].length; a++) {
-            var ai = header.indexOf(x[1][a]);
-            if (ai >= 0) { found[x[0]] = ai; break; }
-          }
-        });
-        if ("name" in found && "gender" in found && "grade" in found) applySheet(found);
-        else showColumnPicker(header, found);
-      }).catch(function (e) {
-        $("excel-error").textContent = "Excel 파일을 읽지 못했습니다 (.xlsx 파일인지 확인해 주세요). " + (e && e.message ? e.message : "");
-      });
-    };
-    reader.readAsArrayBuffer(file);
-  }
-
-  function showColumnPicker(header, found) {
-    ["name", "gender", "grade", "arrival", "leave"].forEach(function (k) {
-      var sel = $("pick-" + k);
-      clear(sel);
-      sel.appendChild(el("option", { value: "", text: k === "arrival" ? "없음 (모두 정시)" : k === "leave" ? "없음 (모두 끝까지)" : "고르기" }));
-      header.forEach(function (h, i) {
-        sel.appendChild(el("option", { value: String(i), text: colLetter(i + 1) + "열" + (h ? ": " + h : "") }));
-      });
-      sel.value = k in found ? String(found[k]) : "";
+  // Excel 파일 → ExcelJS 통합 문서
+  function readWorkbook(file) {
+    if (typeof ExcelJS === "undefined") return Promise.reject(new Error("Excel 기능을 불러오지 못했습니다. lib 폴더가 index.html 옆에 있는지 확인해 주세요."));
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onerror = function () { reject(new Error("파일을 읽지 못했습니다.")); };
+      reader.onload = function () {
+        var wb = new ExcelJS.Workbook();
+        wb.xlsx.load(reader.result).then(function () { resolve(wb); }, reject);
+      };
+      reader.readAsArrayBuffer(file);
     });
-    $("column-picker").hidden = false;
   }
 
-  function applySheet(cols) {
-    var rows = pendingSheet.slice(1).map(function (r, i) {
-      var a = cols.arrival != null ? timeText(pendingRaw[i + 1][cols.arrival]) : "";
-      var l = cols.leave != null ? timeText(pendingRaw[i + 1][cols.leave]) : "";
-      return { name: r[cols.name] || "", gender: r[cols.gender] || "", grade: r[cols.grade] || "", arrival: a, leave: l, xa: !!a, xl: !!l };
-    }).filter(function (p) { return !isBlank(normalize(p)); });
-    if (validPlayers().length && !window.confirm("지금 표에 있는 명단을 지우고 Excel 명단(" + rows.length + "명)으로 바꿀까요?")) return;
-    state.roster = rows;
-    $("column-picker").hidden = true;
-    pendingSheet = null;
-    pendingRaw = null;
-    applyFileSettings();
-    renderRoster();
-    renderReplayNotice();
+  // 시트 → {table: 글자 표 [[...], ...], raw: 같은 표의 셀 값 그대로 (시각 셀용)}
+  function sheetTable(ws) {
+    var table = [], raw = [], width = ws.columnCount;
+    ws.eachRow({ includeEmpty: true }, function (row, r) {
+      var vals = [], raws = [];
+      for (var c = 1; c <= width; c++) {
+        var v = row.getCell(c).value;
+        vals.push(cellText(v).trim());
+        raws.push(v);
+      }
+      table[r - 1] = vals;
+      raw[r - 1] = raws;
+    });
+    for (var i = 0; i < table.length; i++) if (!table[i]) { table[i] = []; raw[i] = []; }
+    return { table: table, raw: raw };
+  }
+
+  // 머리글에서 열 찾기 (4절). 못 찾은 열은 넣지 않는다
+  function findColumns(header) {
+    var found = {};
+    [["name", COLUMN_ALIASES.name], ["gender", COLUMN_ALIASES.gender], ["grade", COLUMN_ALIASES.grade], ["arrival", ARRIVAL_ALIASES], ["leave", LEAVE_ALIASES]].forEach(function (x) {
+      for (var j = 0; j < x[1].length; j++) {
+        var idx = header.indexOf(x[1][j]);
+        if (idx >= 0) { found[x[0]] = idx; break; }
+      }
+    });
+    return found;
+  }
+
+  /*
+   * 그날 대진표 Excel로 다시 보기 (plan_w2_1 3.7, Q10): 파일의 참가자 = 참가(시각 포함), 회원인데 파일에 없음 = 불참, 회원이 아님 = 게스트.
+   * 성별·급수가 지금 회원과 다르면 그날만 파일 값(회원 명단은 바꾸지 않음). 설정·번호 판정은 applyFileSettings (7절) 그대로
+   */
+  function readReplay(file) {
+    var err = $("home-seed-error");
+    err.textContent = "";
+    readWorkbook(file).then(function (wb) {
+      var fs = readFileSettings(wb), ws = wb.worksheets[0];
+      if (!fs || !ws) throw new Error("이 앱이 저장한 대진표 파일이 아닙니다.");
+      var t = sheetTable(ws), cols = findColumns(t.table[0] || []);
+      if (!("name" in cols && "gender" in cols && "grade" in cols)) throw new Error("참가자 명단에서 이름·성별·급수 열을 찾지 못했습니다.");
+      var rows = t.table.slice(1).map(function (r, i) {
+        var a = cols.arrival != null ? timeText(t.raw[i + 1][cols.arrival]) : "";
+        var l = cols.leave != null ? timeText(t.raw[i + 1][cols.leave]) : "";
+        return { name: r[cols.name] || "", gender: r[cols.gender] || "", grade: r[cols.grade] || "", arrival: a, leave: l, xa: !!a, xl: !!l };
+      }).filter(function (p) { return !isBlank(normalize(p)); });
+      if (!okToRestart() || !startNew("")) return;
+      state.fileSettings = fs;
+      applyFileSettings();
+      var s = state.settings;
+      rows.forEach(function (p) {          // 시작·종료 시각은 정시·끝까지로
+        if (p.arrival === s.start) { p.arrival = ""; p.xa = false; }
+        if (p.leave === s.end) { p.leave = ""; p.xl = false; }
+      });
+      state.entries = entriesFrom(rows.map(normalize), null);
+      if (fs.groupName && fs.groupName !== state.groupName) {
+        state.fileNotice.push("⚠ 이 파일은 '" + fs.groupName + "' 모임의 대진입니다. 지금 모임은 '" + state.groupName + "'입니다. 회원이 아닌 사람은 게스트로 넣었습니다.");
+      }
+      state.fileNotice.push("파일의 참가자 " + rows.length + "명을 오늘 명단에 채웠습니다: 불참 " + state.entries.filter(function (e) { return e.absent; }).length +
+        " · 게스트 " + state.entries.filter(function (e) { return e.guest; }).length + " · 성별·급수가 회원 명단과 다른 사람(그날 값) " + state.entries.filter(function (e) { return e.day; }).length + ".");
+      enterSettings();
+    }).catch(function (e) {
+      err.textContent = "Excel 파일을 읽지 못했습니다. " + (e && e.message ? e.message : "");
+    });
   }
 
   // 이 앱이 저장한 Excel이면 '대진표 생성 기준' 시트에서 설정·대진 번호·앱 버전을 읽는다
@@ -730,7 +1123,7 @@
     });
     if (!map["앱 버전"]) return null;
     return {
-      version: map["앱 버전"], seed: map["대진 번호"] || "", date: map["날짜"] || "", start: map["시작 시각"] || "",
+      version: map["앱 버전"], groupName: map["모임 이름"] || "", seed: map["대진 번호"] || "", date: map["날짜"] || "", start: map["시작 시각"] || "",
       end: map["종료 시각"] || "", minutes: map["경기 시간(분)"] || "", courts: map["코트 수"] || "",
       maxGames: map["1인당 최대 경기 수"] || "", slots: map["시간대 수"] || "",
       M: map["총 경기 수"] || "", upper: map["상한"] || "",                 // 7절 다시 보기 판정 (plan_w7b 3.1)
@@ -739,7 +1132,7 @@
   }
 
   /*
-   * 7절: 불러온 파일의 설정을 ① 설정에 채운다. 같은 앱 버전이면 대진 번호도 채운다.
+   * 7절: 불러온 파일의 설정을 ② 설정에 채운다. 같은 앱 버전이면 대진 번호도 채운다.
    * 1.x 파일은 종료 시각이 없으므로 시작 + 시간대 수 × 경기 시간으로 채우고, 대진 번호는 채우지 않는다 (명단·설정만)
    */
   function applyFileSettings() {
@@ -766,7 +1159,7 @@
     // 같은 대진이 나오지 않는 파일(재편성·경기 수를 줄인 2.x·1.x): 앞의 번호가 남아 다른 대진이 만들어지지 않게 비운다 (Q6, W7 결함 1, plan_w7b 3.1)
     else $("set-seed").value = "";
     state.fileNotice.push("불러온 파일의 설정(" + s.start + "–" + s.end + ", " + s.minutes + "분, " + s.courts + "면" +
-      (s.maxGames ? ", 1인당 최대 " + s.maxGames + "경기" : "") + ")을 ① 설정에 채웠습니다." +
+      (s.maxGames ? ", 1인당 최대 " + s.maxGames + "경기" : "") + ")을 ② 설정에 채웠습니다." +
       (same && /^\d{6}$/.test(fs.seed) ? " 대진 번호 " + fs.seed + "도 채웠습니다." : ""));
     if (fs.rest) {
       state.fileNotice.push("⚠ 진행 중에 바꾼 대진은 파일로 다시 만들 수 없습니다(대진을 만든 기기에서만 이어서 바꿀 수 있습니다). 명단과 설정만 불러왔습니다." +
@@ -786,41 +1179,10 @@
     var box = $("replay-notice");
     clear(box);
     var lines = [];
-    if (state.replaySeed) lines.push("대진 번호 " + state.replaySeed + "로 다시 봅니다. 그날의 명단을 지난 명단 또는 Excel 불러오기로 넣어 주세요.");
+    if (state.replaySeed) lines.push("대진 번호 " + state.replaySeed + "로 다시 봅니다. 그날 온 사람과 시각을 똑같이 맞춰야 같은 대진이 나옵니다. 그날 대진표 Excel이 있으면 ① 모임의 [그날 대진표 Excel로]를 쓰세요.");
     lines = lines.concat(state.fileNotice || []);
     lines.forEach(function (t) { box.appendChild(el("p", { text: t })); });
-    if (state.replaySeed) {
-      var last = loadLast();
-      if (last.data) {
-        var b = el("button", { type: "button", text: "지난 명단 불러오기 (" + last.data.roster.length + "명)" });
-        b.addEventListener("click", function () {
-          if (validPlayers().length && !window.confirm("지금 표의 명단을 지난 명단으로 바꿀까요?")) return;
-          state.roster = last.data.roster.map(normalize);
-          renderRoster();
-        });
-        box.appendChild(b);
-      }
-    }
     box.hidden = lines.length === 0;
-  }
-
-  function setMethod(method) {
-    document.querySelectorAll("[data-method]").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-method") === method);
-    });
-    $("method-excel").hidden = method !== "excel";
-  }
-
-  // 첫 화면에서 시작: 설정 → 명단 순서 (8절)
-  function startNew(roster, settings, seed) {
-    state.roster = roster;
-    state.settings = settings ? Object.assign(defaultSettings(), settings, { date: todayStr() }) : null;
-    state.fileSettings = null;
-    state.fileNotice = [];
-    state.result = null;
-    $("set-seed").value = seed || "";
-    setMethod("direct");
-    enterSettings();
   }
 
   // ── 대진 만들기 ─────────────────────────────────────────
@@ -833,11 +1195,18 @@
   function runGenerate(forceNewSeed) {
     var rs = readSettings();
     if (rs.errors.length) { enterSettings(); return; }
+    closeAttCard();
+    joinGuests();                                 // "회원 명단에도 추가"를 켠 게스트
     if (!rosterStatus().ok) { enterRoster(); return; }
     // Q1 (검토 반영): 오늘 대진에 진행 중 변경이 있으면 덮어쓰기 전에 묻는다 (생성 전에)
     var td = todayData();
-    if (td && td.rounds.length &&
-        !window.confirm("오늘 대진에 진행 중 변경이 " + td.rounds.length + "회 있습니다. 새 대진을 만들면 그 기록이 지워집니다. 새로 만들까요?")) return;
+    // 개정 15 (Q2): 오늘 만든 다른 모임의 대진도 덮어쓰기 전에 묻는다
+    var ask = [];
+    if (td && td.date === todayStr() && td.current.info && td.current.info.groupId !== state.groupId) {
+      ask.push("저장된 오늘 대진은 '" + td.current.info.groupName + "' 모임의 것입니다(대진 번호 " + td.current.seed + "). 새 대진을 만들면 그 대진이 지워집니다.");
+    }
+    if (td && td.rounds.length) ask.push("오늘 대진에 진행 중 변경이 " + td.rounds.length + "회 있습니다. 새 대진을 만들면 그 기록이 지워집니다.");
+    if (ask.length && !window.confirm(ask.join("\n") + " 새로 만들까요?")) return;
     var s = rs.s;
     var players = validPlayers();
     var roster = Scheduler.sortRoster(players);   // 7절: 입력 순서와 관계없이 같은 대진
@@ -845,7 +1214,8 @@
     if (forceNewSeed || !/^\d{6}$/.test(seed)) seed = newSeed();
     $("set-seed").value = seed;
     state.settings = s;
-    var saved = saveLast(players, s);
+    var info = infoNow();
+    if (state.groupId) report(Store.saveSettings(state.groupId, s));   // Q11: 모임의 마지막 설정
 
     var search = Scheduler.createSearch(roster, s, parseInt(seed, 10));
     var run = state.running = { cancelled: false };
@@ -854,7 +1224,7 @@
     $("roster-run").disabled = true;
     $("run-text").textContent = "대진을 찾는 중입니다… (대진 번호 " + seed + ")";
     $("run-progress").value = 0;
-    $("roster-block").textContent = saved ? "" : "이 브라우저에서는 기억할 수 없음 (지난 명단을 저장하지 못했습니다).";
+    $("roster-block").textContent = "";
 
     function tick() {
       if (run.cancelled) return finish(null);
@@ -870,18 +1240,20 @@
     function finish(res) {
       state.running = null;
       $("run-status").hidden = true;
-      refreshRosterChecks();
+      if (!state.entries) return;                 // 찾는 동안 다른 모임으로 바꿈
+      refreshAtt();
       if (!res) return;
       if (!res.ok) return showFailure(res, roster, s, seed);
-      buildResult(res, roster, s, seed);
+      buildResult(res, roster, s, seed, info);
       // 오늘 대진으로 저장 (재편성 기록은 지움, Q1)
       saveToday({ format: TODAY_FORMAT, appVersion: Scheduler.SCHEDULER_VERSION, date: s.date,
         settings: { start: s.start, end: s.end, minutes: s.minutes, courts: s.courts, maxGames: s.maxGames },
         current: currentOf(state.result), rounds: [] });
+      dropDraft();
       show("result");
     }
 
-    if (currentView !== "roster") show("roster");   // 진행 상황은 ② 화면에 보인다
+    if (currentView !== "roster") show("roster");   // 진행 상황은 ③ 화면에 보인다
     else refreshSteps();
     setTimeout(tick, 0);
   }
@@ -905,7 +1277,7 @@
     box.hidden = false;
   }
 
-  // ── 결과 (8절 ③) ───────────────────────────────────────
+  // ── 결과 (8절 ④) ───────────────────────────────────────
   // 화면과 이미지에서만 혼복 팀은 남자를 먼저 보인다. t1·t2(생성 순서)는 그대로 두고 Excel·자기 점검은 그것을 쓴다
   function shownTeam(team, type, genderOf) {
     if (type !== "혼복" || genderOf[team[0]] === "남") return team.slice();
@@ -931,17 +1303,18 @@
     });
   }
 
-  function buildResult(res, roster, s, seed) {
+  function buildResult(res, roster, s, seed, info) {
     var meta = { M: res.M, upper: res.upper, ub: res.ub, reductions: res.reductions, repeatOpp: res.repeatOpp, found: res.found, tries: res.tries,
       q: byNameMap(roster, res.q), target: byNameMap(roster, res.target),
       relaxed: res.relaxed, gap: res.gap, phase: res.phase, relaxTries: res.relaxTries };
-    state.result = makeResult({ settings: s, seed: seed, version: res.version, roster: roster, rows: nameRows(res.matches, roster), meta: meta });
+    state.result = makeResult({ settings: s, seed: seed, version: res.version, roster: roster, rows: nameRows(res.matches, roster), meta: meta, info: info });
     renderResult();
   }
 
   /*
    * 저장된 값(이름 행)으로 결과를 만든다. 새로 만든 대진·재편성·"오늘 대진 이어서" 모두 이 함수를 지난다 (6.8.1: 바탕은 값 자체).
-   * o: {settings, seed, version, roster, rows: [{slot, court, type, t1, t2}], meta, rest: null | {n, T, baseSeed, baseRows, history}}
+   * o: {settings, seed, version, roster, rows: [{slot, court, type, t1, t2}], meta, rest: null | {n, T, baseSeed, baseRows, history},
+   *     info: null | {groupId, groupName, mode, absent: [이름], guests: [이름]} (개정 15)}
    */
   function makeResult(o) {
     var s = o.settings, roster = o.roster, meta = o.meta || {};
@@ -1011,6 +1384,7 @@
       tries: meta.tries,
       meta: meta,
       rest: rest,
+      info: o.info || null,
       lateCount: people.filter(function (p) { return p.late; }).length,
       earlyCount: people.filter(function (p) { return p.early; }).length,
       lastEnd: lastEndText(s, loads),
@@ -1049,8 +1423,8 @@
     var meta = $("result-meta");
     clear(meta);
     var endFull = Scheduler.slotTime(s.start, s.minutes, R.S);
-    [["날짜", dateLabel(s.date)], ["대진 번호", R.seed], ["앱 버전", R.version],
-     ["시간", s.start + " ~ " + endFull + (R.lastEnd && R.lastEnd !== endFull ? " (실제 마지막 경기 종료 " + R.lastEnd + ")" : "")]].forEach(function (x) {
+    (R.info ? [["모임", R.info.groupName]] : []).concat([["경기 방식", Store.MODE_LABEL], ["날짜", dateLabel(s.date)], ["대진 번호", R.seed], ["앱 버전", R.version],
+     ["시간", s.start + " ~ " + endFull + (R.lastEnd && R.lastEnd !== endFull ? " (실제 마지막 경기 종료 " + R.lastEnd + ")" : "")]]).forEach(function (x) {
       meta.appendChild(el("span", null, [x[0] + " ", el("b", { text: String(x[1]) })]));
     });
     var ri = $("result-rest-info");
@@ -1353,6 +1727,16 @@
     var y = window.scrollY;
     fn();
     if (window.scrollY !== y) window.scrollTo(0, y);
+  }
+
+  // 누른 것(get이 돌려주는 요소)이 화면의 같은 자리에 있게. 위쪽에 열려 있던 카드가 닫혀 밀릴 때만 스크롤을 그만큼 맞춘다
+  function holdPos(get, fn) {
+    var n = get(), y = window.scrollY, top = n ? n.getBoundingClientRect().top : 0;
+    fn();
+    var m = n && get();
+    if (!m) { if (window.scrollY !== y) window.scrollTo(0, y); return; }
+    var d = m.getBoundingClientRect().top - top;
+    if (Math.abs(d) > 0.5) window.scrollBy(0, d);
   }
 
   function focusNoScroll(node) {
@@ -1945,6 +2329,7 @@
     function finish(res) {
       state.running = null;
       $("rest-status").hidden = true;
+      if (!state.result) return;                  // 찾는 동안 그 모임이 없어짐
       if (!res) { if (!(again && again.replaceLast)) renderRestPreview(); return; }
       if (!res.ok) {
         showRestFailure(res, s, { T: T, changes: changes, replaceLast: !!(again && again.replaceLast) });
@@ -1963,18 +2348,27 @@
       var td = todayData() || { format: TODAY_FORMAT, appVersion: Scheduler.SCHEDULER_VERSION, date: s.date,
         settings: { start: s.start, end: s.end, minutes: s.minutes, courts: s.courts, maxGames: s.maxGames }, current: currentOf(R), rounds: [] };
       var before = currentOf(R);
+      // 개정 15: 진행 중 새로 온 사람은 회원 명단에 없으면 게스트. 불참 인원은 처음 대진을 만들 때 기준 그대로
+      var info = null;
+      if (R.info) {
+        var mem = membersByName(Store.byId(R.info.groupId));
+        info = Object.assign({}, R.info, { guests: R.info.guests.concat(changes.filter(function (c) {
+          return c.kind === "new" && !mem[c.name] && R.info.guests.indexOf(c.name) < 0;
+        }).map(function (c) { return c.name; })) });
+      }
       var relax = { relaxed: res.relaxed, gap: res.gap };
       var history = (R.rest ? R.rest.history : []).concat([{ n: round.n, T: T, baseSeed: R.seed, seed: seed, changes: changes,
         lambda: res.lambda, Mrest: res.M, version: res.version, relax: relax }]);
       state.result = makeResult({ settings: s, seed: seed, version: res.version, roster: roster, rows: nameRows(res.matches, roster), meta: meta,
-        rest: { n: round.n, T: T, baseSeed: R.seed, baseRows: base.rows, history: history } });
+        rest: { n: round.n, T: T, baseSeed: R.seed, baseRows: base.rows, history: history }, info: info });
       td.current = currentOf(state.result);
       td.rounds = (again && again.replaceLast ? td.rounds.slice(0, -1) : td.rounds).concat([{ n: round.n, T: T, baseSeed: R.seed, seed: seed, changes: changes,
         lambda: res.lambda, Mrest: res.M, version: res.version, relax: relax, before: before }]);
       td.appVersion = Scheduler.SCHEDULER_VERSION;
       saveToday(td);
-      // ② 명단·대진 번호도 바뀐 명단으로 (낡은 결과 판정이 맞도록)
-      state.roster = roster.map(normalize);
+      // ③ 명단·대진 번호도 바뀐 명단으로 (낡은 결과 판정이 맞도록)
+      state.entries = entriesFrom(roster, info);
+      dropDraft();
       $("set-seed").value = seed;
       state.result.snapshot = currentSnapshot();
       renderResult();
@@ -2013,18 +2407,22 @@
       rest = { n: last.n, T: last.T, baseSeed: last.baseSeed, baseRows: last.before.rows,
         history: td.rounds.map(function (r) { return { n: r.n, T: r.T, baseSeed: r.baseSeed, seed: r.seed, changes: r.changes, lambda: r.lambda, Mrest: r.Mrest, version: r.version, relax: r.relax }; }) };
     }
-    return makeResult({ settings: s, seed: cur.seed, version: cur.version, roster: cur.roster, rows: cur.rows, meta: cur.meta, rest: rest });
+    return makeResult({ settings: s, seed: cur.seed, version: cur.version, roster: cur.roster, rows: cur.rows, meta: cur.meta, rest: rest, info: cur.info });
   }
 
   function showToday(td) {
+    var info = td.current.info || null, g = info && Store.byId(info.groupId);
+    if (g) report(Store.select(g.id));                 // 그 모임이 지금 모임이 된다 (plan_w2_1 3.3)
+    resetSession();
+    state.groupId = g ? g.id : null;
+    state.groupName = g ? g.name : info ? info.groupName : "";
     var s = Object.assign({ date: td.date }, td.settings);
     state.settings = s;
     fillSettingsInputs(s);
-    state.roster = td.current.roster.map(normalize);
-    state.replaySeed = "";
-    state.fileNotice = [];
+    state.entries = entriesFrom(td.current.roster, info);
     $("set-seed").value = td.current.seed;
     state.result = resultFromToday(td);
+    if (g && info.groupName !== g.name) state.result.info = Object.assign({}, info, { groupName: g.name });
     state.result.snapshot = currentSnapshot();
     renderResult();
     show("result");
@@ -2081,7 +2479,8 @@
     // 1) 참가자 명단 — 첫 번째 시트, 1행 머리글 (9절)
     var ws = wb.addWorksheet("참가자 명단", { views: [{ state: "frozen", ySplit: 1 }] });
     header(ws, ["이름", "성별", "급수", "급수 점수", "참가 시각", "퇴장 시각", "참여 시간대 수", "몫", "배정 경기 수", "2연속 횟수"]
-      .concat(R.rest ? ["변동", "지금까지 경기", "남은 몫", "남은 배정", "하루 합계"] : []));
+      .concat(R.rest ? ["변동", "지금까지 경기", "남은 몫", "남은 배정", "하루 합계"] : [], ["게스트"]));
+    var guestCol = R.rest ? 16 : 11;                      // 맨 끝 열 (기존 열의 위치는 그대로)
     R.people.forEach(function (p, i) {
       var r = i + 2;
       put(ws, r, 1, p.name, { text: true });
@@ -2101,8 +2500,9 @@
         put(ws, r, 14, p.r);
         put(ws, r, 15, p.g0 + p.r);
       }
+      put(ws, r, guestCol, R.info && R.info.guests.indexOf(p.name) >= 0 ? "게스트" : null);
     });
-    widths(ws, [14, 8, 8, 11, 11, 11, 15, 9, 13, 11].concat(R.rest ? [20, 13, 10, 10, 10] : []));
+    widths(ws, [14, 8, 8, 11, 11, 11, 15, 9, 13, 11].concat(R.rest ? [20, 13, 10, 10, 10] : [], [9]));
 
     // 2) 대진표 생성 기준
     ws = wb.addWorksheet("대진표 생성 기준");
@@ -2160,6 +2560,13 @@
         if (row[1] === "1인당 경기 수") row[3] = "하루 합계 = 지금까지 + 남은 배정 (남은 배정은 남은 몫의 내림 또는 올림, 6.8.4)";
         if (row[1] === "2연속 총 횟수") { row[2] = R.dayDoubles; row[3] = "하루 전체 (참고). 판정은 남은 2연속(ⓗ′)"; }
       });
+    }
+    // 개정 15 (9절): 모임 이름·경기 방식은 날짜 위에, 불참 인원은 참가 인원 아래에. 기존 항목 이름은 그대로
+    info.splice(0, 0, ["기록", "경기 방식", Store.MODE_LABEL, ""]);
+    if (R.info) {
+      info.splice(0, 0, ["기록", "모임 이름", R.info.groupName, ""]);
+      var at = info.map(function (r) { return r[1]; }).indexOf("참가 인원");
+      info.splice(at + 1, 0, ["계산", "불참 인원", R.info.absent.length, "처음 대진을 만들 때 불참으로 표시한 회원"]);
     }
     info.forEach(function (row, i) {
       put(ws, i + 2, 1, row[0]);
@@ -2304,7 +2711,7 @@
   }
 
   // ── 카톡 안 브라우저 (4.3) ──────────────────────────────
-  // ② 명단 화면 첫머리에 안내. 결과 화면의 안내는 [Excel 저장]·[이미지 공유]를 누를 때 보인다
+  // ③ 명단 화면 첫머리에 안내. 결과 화면의 안내는 [Excel 저장]·[이미지 공유]를 누를 때 보인다
   function setupKakaoNotice() {
     if (!IN_KAKAO) return;
     var url = String(location.href).split(/[?#]/)[0];
@@ -2333,6 +2740,8 @@
   function init() {
     $("app-version").textContent = Scheduler.SCHEDULER_VERSION;
     $("build-info").textContent = "앱 버전 " + Scheduler.SCHEDULER_VERSION + " · 화면 수정 " + UI_BUILD;
+    Store.load();
+    Club.init(clubHost());
     renderHome();
     setupKakaoNotice();
     $("kakao-copy").addEventListener("click", function () { copyUrl($("kakao-url"), $("kakao-copy-msg")); });
@@ -2342,69 +2751,38 @@
       b.addEventListener("click", function () { goStep(b.getAttribute("data-step")); });
     });
 
-    $("home-new").addEventListener("click", function () {
-      state.replaySeed = "";
-      startNew([], null, "");
-    });
-    $("home-last").addEventListener("click", function () {
-      var last = loadLast();
-      state.replaySeed = "";
-      if (last.data) startNew(last.data.roster.map(normalize), last.data.settings || null, "");
-    });
+    renderModes();
+    $("home-new").addEventListener("click", function () { if (okToRestart() && startNew("")) enterSettings(); });
+    $("home-draft-go").addEventListener("click", function () { continueDraft(false); });
     $("home-replay").addEventListener("click", function () {
       var v = $("home-seed").value.trim();
       if (!/^\d{6}$/.test(v)) { $("home-seed-error").textContent = "대진 번호는 6자리 숫자입니다."; return; }
       $("home-seed-error").textContent = "";
+      if (!okToRestart() || !startNew(v)) return;                      // 그 모임의 마지막 설정도 함께 (8절 0)
       state.replaySeed = v;
-      var last = loadLast();
-      startNew([], last.data && last.data.settings ? last.data.settings : null, v);   // 지난 설정도 함께 (8절 0)
+      enterSettings();
     });
+    $("home-replay-excel").addEventListener("click", function () { $("replay-file").click(); });
+    $("replay-file").addEventListener("change", function (e) {
+      var f = e.target.files && e.target.files[0];
+      if (f) readReplay(f);
+      e.target.value = "";
+    });
+    $("store-reload").addEventListener("click", reloadStore);
+    $("store-msg-close").addEventListener("click", function () { $("store-msg").hidden = true; });
 
     ["set-date", "set-start", "set-end", "set-minutes", "set-courts", "set-max"].forEach(function (id) {
       $(id).addEventListener("input", refreshSettings);
     });
-    $("settings-back").addEventListener("click", function () { renderHome(); show("home"); });
+    ["settings-back", "roster-home", "result-home"].forEach(function (id) { $(id).addEventListener("click", goHome); });   // [처음으로] (개정 16)
     $("settings-next").addEventListener("click", enterRoster);
 
-    document.querySelectorAll("[data-method]").forEach(function (b) {
-      b.addEventListener("click", function () { setMethod(b.getAttribute("data-method")); });
+    $("att-time").addEventListener("click", function () {
+      keepScroll(function () { closeAttCard(); att.time = !att.time; paintTimeMode(); refreshAtt(); });
     });
-    $("excel-file").addEventListener("change", function (e) {
-      var f = e.target.files && e.target.files[0];
-      if (f) readExcel(f);
-      e.target.value = "";
-    });
-    $("pick-apply").addEventListener("click", function () {
-      var cols = {}, bad = false;
-      ["name", "gender", "grade"].forEach(function (k) {
-        var v = $("pick-" + k).value;
-        if (v === "") bad = true; else cols[k] = parseInt(v, 10);
-      });
-      if (bad) { $("excel-error").textContent = "이름·성별·급수 열을 모두 골라 주세요."; return; }
-      ["arrival", "leave"].forEach(function (k) {   // 참가·퇴장 시각 열은 고르지 않아도 된다
-        var v = $("pick-" + k).value;
-        if (v !== "") cols[k] = parseInt(v, 10);
-      });
-      var chosen = Object.keys(cols).map(function (k) { return cols[k]; });
-      if (chosen.some(function (v, i) { return chosen.indexOf(v) !== i; })) {
-        $("excel-error").textContent = "서로 다른 열을 골라 주세요."; return;
-      }
-      $("excel-error").textContent = "";
-      applySheet(cols);
-    });
-
-    $("roster-add").addEventListener("click", function () {
-      state.roster.push({ name: "", gender: "", grade: "", arrival: "", leave: "" });
-      renderRoster();
-      var inputs = $("roster-body").querySelectorAll("input");
-      if (inputs.length) inputs[inputs.length - 1].focus();
-    });
-    $("roster-clear").addEventListener("click", function () {
-      if (state.roster.length && !window.confirm("표의 명단을 모두 지울까요?")) return;
-      state.roster = [];
-      renderRoster();
-    });
-    $("set-seed").addEventListener("input", refreshRosterChecks);
+    $("att-guest").addEventListener("click", addGuest);
+    window.addEventListener("resize", function () { if (currentView === "roster") { placeCard(); showTyping(); } });   // 화면을 돌리면 한 줄의 버튼 수가 바뀜. 키보드가 올라올 때도 일어남
+    $("set-seed").addEventListener("input", refreshAtt);
     $("roster-back").addEventListener("click", function () {
       if (state.running) state.running.cancelled = true;
       enterSettings();
@@ -2419,8 +2797,8 @@
     $("result-excel").addEventListener("click", saveExcel);
     $("result-image").addEventListener("click", shareImage);
     $("stale-rerun").addEventListener("click", function () {
-      if (readSettings().errors.length) { enterSettings(); return; }   // 설정 오류는 ① 화면에서 보인다
-      if (!rosterStatus().ok) { enterRoster(); return; }               // 명단이 덜 고쳐졌으면 ② 화면에서
+      if (readSettings().errors.length) { enterSettings(); return; }   // 설정 오류는 ② 화면에서 보인다
+      if (!rosterStatus().ok) { enterRoster(); return; }               // 명단이 덜 고쳐졌으면 ③ 화면에서
       runGenerate(false);
     });
     $("result-again").addEventListener("click", function () {
