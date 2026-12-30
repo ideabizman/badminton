@@ -198,5 +198,107 @@
     });
   }
 
-  global.ScheduleImage = { LAYOUT: L, COLOR: COLOR, size: size, draw: draw, toPngBlob: toPngBlob, fileName: fileName };
+  // ── 통계·시상 이미지 (개정 18, 8.2.6). 결과만 그린다. 위의 대진표 그리기와 따로 움직인다 ─────────────
+  var S = { width: 1038, pad: 24, headerH: 186, rowH: 52, foot: 28, cols: [80, 270, 90, 90, 80, 80, 150, 150],
+    titleH: 64, rankW: 110, valueW: 170, lineH: 44, nameFont: 26 };
+  var STAT_HEAD = ["순위", "이름", "급수", "경기", "승", "패", "승률", "득실차"];
+
+  function sheet(height, lines) {
+    var canvas = document.createElement("canvas");
+    canvas.width = S.width;
+    canvas.height = height;
+    var ctx = canvas.getContext("2d"), inner = S.width - S.pad * 2, mid = S.width / 2;
+    ctx.fillStyle = COLOR.bg;
+    ctx.fillRect(0, 0, S.width, height);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = COLOR.text;
+    fitText(ctx, lines[0], mid, S.pad + 28, inner, 38, 24, true, null);
+    fitText(ctx, lines[1], mid, S.pad + 84, inner, 28, 14, true, null);
+    ctx.fillStyle = COLOR.muted;
+    fitText(ctx, lines[2], mid, S.pad + 132, inner, 26, 16, false, null);
+    return { canvas: canvas, ctx: ctx };
+  }
+
+  // o: {title, sub, base, rows: [[순위, 이름, 급수, 경기, 승, 패, 승률, 득실차]]} (모두 글자)
+  function drawStats(o) {
+    var height = S.pad + S.headerH + S.rowH * (o.rows.length + 1) + S.foot + S.pad;
+    var c = sheet(height, [o.title, o.sub, o.base]), ctx = c.ctx, y = S.pad + S.headerH, stats = { shrunk: 0, clipped: 0, minFont: S.nameFont };
+    [STAT_HEAD].concat(o.rows).forEach(function (r, i) {
+      var x = S.pad;
+      ctx.fillStyle = i === 0 ? COLOR.head : i % 2 ? COLOR.bg : "#f6f7f9";
+      ctx.fillRect(S.pad, y, S.width - S.pad * 2, S.rowH);
+      ctx.fillStyle = COLOR.text;
+      r.forEach(function (v, j) {
+        fitText(ctx, v, x + S.cols[j] / 2, y + S.rowH / 2, S.cols[j] - 12, i ? S.nameFont : 24, 13, i === 0 || j < 2, stats);
+        x += S.cols[j];
+      });
+      ctx.strokeStyle = COLOR.line;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(S.pad + 0.5, y + 0.5, S.width - S.pad * 2 - 1, S.rowH);
+      y += S.rowH;
+    });
+    return { canvas: c.canvas, width: S.width, height: height, stats: stats };
+  }
+
+  // 이름들을 폭에 맞춰 줄로 나눈다. 이름 하나를 가르지 않고, 빼지도 않는다 (공동 수상자가 많을 때)
+  function wrapNames(ctx, names, maxW) {
+    var lines = [], cur = "";
+    names.forEach(function (n) {
+      var t = cur ? cur + " · " + n : n;
+      if (cur && ctx.measureText(t).width > maxW) { lines.push(cur); cur = n; } else cur = t;
+    });
+    lines.push(cur);
+    return lines;
+  }
+
+  // o: {title, sub, base, awards: [{title, groups: [{rank, names: [글자], value}]}]}
+  function drawAwards(o) {
+    var probe = document.createElement("canvas").getContext("2d"), nameW = S.width - S.pad * 2 - S.rankW - S.valueW;
+    probe.font = font(S.nameFont, true);
+    var height = S.pad + S.headerH + S.foot + S.pad;
+    var parts = o.awards.map(function (a) {
+      var groups = a.groups.map(function (g) { var l = wrapNames(probe, g.names, nameW - 24); return { g: g, lines: l, h: Math.max(1, l.length) * S.lineH + 16 }; });
+      height += S.titleH + (groups.length ? groups.reduce(function (n, x) { return n + x.h; }, 0) : S.lineH + 16);
+      return { title: a.title, groups: groups };
+    });
+    var c = sheet(height, [o.title, o.sub, o.base]), ctx = c.ctx, y = S.pad + S.headerH, x0 = S.pad, stats = { shrunk: 0, clipped: 0, minFont: S.nameFont };
+    parts.forEach(function (p) {
+      ctx.fillStyle = COLOR.head;
+      ctx.fillRect(x0, y, S.width - S.pad * 2, S.titleH);
+      ctx.fillStyle = COLOR.text;
+      fitText(ctx, p.title, S.width / 2, y + S.titleH / 2, S.width - S.pad * 2 - 24, 28, 18, true, stats);
+      y += S.titleH;
+      if (!p.groups.length) {
+        ctx.fillStyle = COLOR.emptyText;
+        ctx.font = font(24, false);
+        ctx.fillText("수상자 없음", S.width / 2, y + (S.lineH + 16) / 2);
+        y += S.lineH + 16;
+      }
+      p.groups.forEach(function (x) {
+        ctx.fillStyle = COLOR.text;
+        fitText(ctx, x.g.rank + "위", x0 + S.rankW / 2, y + x.h / 2, S.rankW - 12, 28, 18, true, stats);
+        x.lines.forEach(function (l, i) { fitText(ctx, l, x0 + S.rankW + nameW / 2, y + 8 + S.lineH * i + S.lineH / 2, nameW - 12, S.nameFont, 13, true, stats); });
+        fitText(ctx, x.g.value, x0 + S.rankW + nameW + S.valueW / 2, y + x.h / 2, S.valueW - 12, 28, 18, true, stats);
+        ctx.strokeStyle = COLOR.line;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0 + 0.5, y + 0.5, S.width - S.pad * 2 - 1, x.h);
+        y += x.h;
+      });
+    });
+    return { canvas: c.canvas, width: S.width, height: height, stats: stats };
+  }
+
+  function blobOf(d) {
+    return new Promise(function (resolve, reject) {
+      d.canvas.toBlob(function (blob) {
+        if (blob) resolve({ blob: blob, width: d.width, height: d.height, stats: d.stats }); else reject(new Error("이미지를 만들지 못했습니다."));
+      }, "image/png");
+    });
+  }
+  function statsBlob(o) { return blobOf(drawStats(o)); }
+  function awardsBlob(o) { return blobOf(drawAwards(o)); }
+
+  global.ScheduleImage = { LAYOUT: L, COLOR: COLOR, size: size, draw: draw, toPngBlob: toPngBlob, fileName: fileName,
+    drawStats: drawStats, drawAwards: drawAwards, statsBlob: statsBlob, awardsBlob: awardsBlob };
 })(this);

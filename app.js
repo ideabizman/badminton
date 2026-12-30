@@ -1,6 +1,8 @@
 /*
  * app.js — 화면 동작. 대진 생성 규칙은 scheduler.js, 자기 점검은 checker.js, 실패 안내는 advice.js에 있다.
  * 명단은 이 브라우저 안에서만 다루고, 외부로 보내지 않는다.
+ * 개정 18 (W2-2): ④에 [점수 입력]·[오늘 통계], ① [기록·통계](club.js)에서 여는 지난 기록. 점수는 store.js의 하루 기록에만, 계산은 stats.js.
+ *                 8.3: 대진을 계산하는 방법은 화면에 쓰지 않고 결과만 보인다 (Excel은 그대로)
  * 개정 16 (W2-1b): ① 모임(첫 화면) → ② 설정 → ③ 명단 → ④ 결과. 1인당 경기 수는 입력하지 않고 참여 시간에 비례해 계산한다.
  * 개정 15 (W2-1): ③ 명단은 모임 회원의 오늘 명단(이름 버튼·사람 카드·게스트). 모임·회원 저장은 store.js, 그 화면은 club.js.
  * 개정 10 (W7): ④ 결과의 [진행 중 변경] → 진행 중 재편성 화면(8.1). 오늘 대진은 이 기기에만 저장한다(plan_w7.md 2.2).
@@ -24,7 +26,7 @@
   var STEP_BUDGET_MS = 40;     // 한 번에 계산하는 시간. 그 사이에 화면을 다시 그린다
   // 화면 수정일 (12절: 다시 올린 뒤 새 화면이 보이는지 확인용). 생성 결과와 관계없으므로 SCHEDULER_VERSION과 따로 둔다.
   // 바꿀 때 index.html의 ?v= 날짜도 함께 바꾼다
-  var UI_BUILD = "2026-12-30 W2-1b";
+  var UI_BUILD = "2026-12-30 W2-2";
   var STALE_MSG = "명단·설정이 바뀌었습니다. [다시 만들기]를 눌러야 반영됩니다";
   // 카톡 안 브라우저 (4.3). 브라우저 정보는 이 기기 안에서 읽기만 한다
   var IN_KAKAO = /KAKAOTALK/i.test(navigator.userAgent || "");
@@ -40,6 +42,7 @@
     fresh: true,            // 화면을 연 뒤 아직 시작하거나 모임을 바꾸지 않음 (표시하던 출석을 ②·③에서 이어서 열지)
     draftLive: false,       // 임시 저장된 출석이 지금 이 화면의 오늘 명단에서 온 것인지 ([이어서]가 다시 읽지 않게)
     result: null,
+    rtab: "grid",           // ④에서 보고 있는 탭 (grid | mine | score)
     running: null,
     today: null,            // 오늘 대진 {format, savedAt, appVersion, date, settings, current, rounds} (저장소와 같은 내용, 저장이 안 되는 브라우저에서도 이 화면 동안은 씀)
     restForm: null          // 진행 중 변경 화면의 입력 (newRestForm). edits: {이름: {absent, arrival, leave}}, newcomers, 열린 카드·이름 버튼, showAll: 미리보기 사람별 표 [전체 보기]
@@ -88,14 +91,14 @@
   }
 
   // ── 화면 전환 ───────────────────────────────────────────
-  var VIEWS = ["home", "groups", "members", "settings", "roster", "result", "rest"];
+  var VIEWS = ["home", "groups", "members", "settings", "roster", "result", "rest", "stats", "day", "past"];
   var currentView = "home";
 
   function show(view) {
     if (currentView === "roster" && view !== "roster") closeAttCard();   // 카드를 닫을 때 하는 일(회원 명단에도 추가)을 빠뜨리지 않게
     currentView = view;
     VIEWS.forEach(function (v) { $("view-" + v).hidden = v !== view; });
-    if (view === "result") { updateStale(); refreshResultButtons(); }
+    if (view === "result") { updateStale(); refreshResultButtons(); setResultTab(state.rtab); }
     refreshSteps();
     window.scrollTo(0, 0);
   }
@@ -120,8 +123,9 @@
 
   function refreshSteps() {
     $("step-msg").textContent = "";
-    // 모임 관리·회원 명단은 ① 안의 화면, 진행 중 변경은 ④ 결과 위에 겹친 화면
-    var idx = VIEWS.indexOf(currentView === "rest" ? "result" : currentView === "groups" || currentView === "members" ? "home" : currentView);
+    // 모임 관리·회원 명단·기록·통계·지난 기록은 ① 안의 화면, 진행 중 변경·오늘 통계는 ④ 결과 위에 겹친 화면
+    var over = { rest: "result", groups: "home", members: "home", stats: "home", past: "home", day: dv && dv.from === "result" ? "result" : "home" };
+    var idx = VIEWS.indexOf(over[currentView] || currentView);
     $("roster-home").disabled = !!state.running;       // 찾는 중에는 ①로 갈 수 없다 (안내 글은 화면 맨 위라 아래 버튼에서는 안 보임)
     document.querySelectorAll(".steps [data-step]").forEach(function (b) {
       var step = b.getAttribute("data-step");
@@ -724,8 +728,8 @@
         : "참여 시간대가 짧은 사람이 많아 " + ub.byH + "경기까지입니다");
     }
     if (ub.bySlot < ub.full) out.push("와 있는 사람이 적은 시간대는 코트를 다 채울 수 없습니다");
-    if (ub.byWindow < ub.bySlot) out.push("3연속 경기 금지 때문에 세 시간대를 연달아 꽉 채울 수 없습니다 (한 사람은 세 시간대 중 최대 2경기)");
-    if (pl.parityDrops.length) out.push("남자·여자 출전 합을 짝수로 맞추려고 " + pl.parityDrops.join("·") + "경기를 건너뛰었습니다");
+    if (ub.byWindow < ub.bySlot) out.push("인원에 비해 코트가 많아 다 채울 수 없습니다");
+    if (pl.parityDrops.length) out.push("남녀 인원 구성 때문에 코트를 다 채울 수 없습니다");
     return out;
   }
 
@@ -760,21 +764,20 @@
     items.forEach(function (it) { t.appendChild(el("tr", null, [el("th", { text: it[0] }), el("td", { class: "left", text: it[1] })])); });
     box.appendChild(el("div", { class: "table-wrap" }, [t]));
 
-    // 참여 구간별 몫
+    // 참여 구간별 경기 수
     var groups = {}, order = [];
     pl.iv.people.forEach(function (p) {
       var k = p.f + "-" + p.l;
-      if (!groups[k]) { groups[k] = { f: p.f, l: p.l, m: p.m, q: pl.quota.q[p.index], g: [] }; order.push(k); }
+      if (!groups[k]) { groups[k] = { f: p.f, l: p.l, m: p.m, g: [] }; order.push(k); }
       groups[k].g.push(pl.quota.target[p.index]);
     });
     order.sort(function (a, b) { return (groups[a].f - groups[b].f) || (groups[b].l - groups[a].l); });
     var gt = el("table", { class: "preview-table" });
-    gt.appendChild(el("tr", null, ["참여 구간", "시간대", "인원", "몫", "경기 수"].map(function (h) { return el("th", { text: h }); })));
+    gt.appendChild(el("tr", null, ["참여 구간", "시간대", "인원", "경기 수"].map(function (h) { return el("th", { text: h }); })));
     order.forEach(function (k) {
       var g = groups[k];
-      gt.appendChild(el("tr", null, [intervalLabel(s, g.f, g.l), g.m + "개", g.g.length + "명", g.q.toFixed(2), distText(g.g)].map(function (v) { return el("td", { text: String(v) }); })));
+      gt.appendChild(el("tr", null, [intervalLabel(s, g.f, g.l), g.m + "개", g.g.length + "명", distText(g.g)].map(function (v) { return el("td", { text: String(v) }); })));
     });
-    box.appendChild(el("p", { class: "hint", text: "참여 구간별 몫 = 출전 자리(4 × 경기 수)를 참여 시간대 수에 비례해 나눈 값" }));
     box.appendChild(el("div", { class: "table-wrap" }, [gt]));
 
     var why = emptyReasons(pl, s);
@@ -839,6 +842,7 @@
     $("home-empty").hidden = !!g;
     $("home-new").disabled = !g;
     $("home-members").disabled = !g;
+    $("home-stats").disabled = !g;
     $("home-members").textContent = "회원 명단 관리" + (g ? " (" + g.members.length + "명)" : "");
     $("home-replay").disabled = !g;
     $("home-replay-excel").disabled = !g;
@@ -969,6 +973,9 @@
     if (state.groupId && !Store.byId(state.groupId)) { resetSession(); goHome(); return; }
     if (currentView === "home") renderHome();
     else if (currentView === "roster") { closeAttCard(); syncEntries(); renderAtt(); }
+    else if (currentView === "result") setResultTab(state.rtab);
+    else if (currentView === "past") { if (Store.day(pv.gid, pv.date)) openPast(pv.gid, pv.date); else Club.openStats(true); }
+    else if (currentView === "day") { if (Store.day(dv.gid, dv.date)) renderDay(); else if (dv.from === "result") show("result"); else Club.openStats(true); }
     else Club.refresh(currentView);
   }
 
@@ -977,13 +984,9 @@
     return {
       $: $, el: el, clear: clear, show: show, goHome: goHome, renderHome: renderHome, keepScroll: keepScroll, holdPos: holdPos, choiceButtons: choiceButtons,
       readWorkbook: readWorkbook, sheetTable: sheetTable, findColumns: findColumns, colLetter: colLetter, download: download, report: report,
+      today: todayStr, dateLabel: dateLabel, openPast: openPast, sharePng: sharePng, tabBar: tabBar,
       inKakao: IN_KAKAO, versionText: Scheduler.SCHEDULER_VERSION + " · 화면 " + UI_BUILD,
-      copyBox: function () {
-        var inp = el("input", { class: "kakao-url", readonly: "", "aria-label": "이 화면의 주소" }), msg = el("p", { class: "hint" }), b = el("button", { type: "button", text: "주소 복사" });
-        inp.value = $("kakao-url").value;
-        b.addEventListener("click", function () { copyUrl(inp, msg); });
-        return el("div", null, [el("div", { class: "row" }, [inp, b]), msg]);
-      },
+      copyBox: copyBox,
       onGroupChanged: function () { resetSession(); renderHome(); },
       onRestored: function () { resetSession(); renderHome(); },
       onGroupRenamed: function () { var g = sessionGroup(); if (g) { state.groupName = g.name; if (state.result && state.result.info) { state.result.info = Object.assign({}, state.result.info, { groupName: g.name }); renderResult(); } } },
@@ -1166,9 +1169,9 @@
         (/^\d{6}$/.test(fs.firstSeed) ? " 처음 대진은 대진 번호 " + fs.firstSeed + "로 다시 볼 수 있습니다" +
           (fs.version !== Scheduler.SCHEDULER_VERSION ? "(앱 버전이 바뀌어 다를 수 있음)." : ".") : ""));
     } else if (same && fs.version !== Scheduler.SCHEDULER_VERSION) {
-      state.fileNotice.push("이 파일은 앱 버전 " + fs.version + "으로 만들었습니다. " + Scheduler.SCHEDULER_VERSION + "은 코트를 다 채우지 못할 때만 다르게 만들므로 이 대진은 같게 나옵니다.");
+      state.fileNotice.push("이 파일은 앱 버전 " + fs.version + "으로 만들었습니다. 이 대진은 지금 앱에서도 같게 나옵니다.");
     } else if (sameRule) {
-      state.fileNotice.push("⚠ 이 파일은 앱 버전 " + fs.version + "으로 만들었습니다. " + Scheduler.SCHEDULER_VERSION + "은 코트를 더 채우도록 바뀌어 같은 대진이 나오지 않을 수 있습니다. 명단과 설정만 불러왔습니다.");
+      state.fileNotice.push("⚠ 이 파일은 앱 버전 " + fs.version + "으로 만들었습니다. 앱 버전이 달라 같은 대진이 나오지 않을 수 있습니다. 명단과 설정만 불러왔습니다.");
     } else if (!same) {
       state.fileNotice.push("⚠ 이 파일은 앱 버전 " + fs.version + "로 만들었고 지금은 " + Scheduler.SCHEDULER_VERSION + "입니다. 앱 버전이 달라 같은 대진이 나오지 않습니다. 명단과 설정만 불러왔습니다.");
     }
@@ -1203,15 +1206,22 @@
     // 개정 15 (Q2): 오늘 만든 다른 모임의 대진도 덮어쓰기 전에 묻는다
     var ask = [];
     if (td && td.date === todayStr() && td.current.info && td.current.info.groupId !== state.groupId) {
-      ask.push("저장된 오늘 대진은 '" + td.current.info.groupName + "' 모임의 것입니다(대진 번호 " + td.current.seed + "). 새 대진을 만들면 그 대진이 지워집니다.");
+      ask.push("저장된 오늘 대진은 '" + td.current.info.groupName + "' 모임의 것입니다(대진 번호 " + td.current.seed +
+        "). 새 대진을 만들면 그 대진은 더 이상 [진행 중 변경]을 할 수 없습니다. 대진표와 점수는 그 모임의 [지난 기록]에 남습니다.");
     }
     if (td && td.rounds.length) ask.push("오늘 대진에 진행 중 변경이 " + td.rounds.length + "회 있습니다. 새 대진을 만들면 그 기록이 지워집니다.");
-    if (ask.length && !window.confirm(ask.join("\n") + " 새로 만들까요?")) return;
     var s = rs.s;
     var players = validPlayers();
     var roster = Scheduler.sortRoster(players);   // 7절: 입력 순서와 관계없이 같은 대진
     var seed = $("set-seed").value.trim();
     if (forceNewSeed || !/^\d{6}$/.test(seed)) seed = newSeed();
+    // 그날 기록의 점수 (8.2.1): 명단·설정·번호·버전이 모두 같으면 같은 대진이 나오므로 묻지 않고 점수도 그대로
+    var old = state.groupId ? Store.day(state.groupId, s.date) : null;
+    var keep = !!old && sameInput(old, roster, s, seed);
+    if (old && !keep && Stats.scoredCount(old)) ask.push(s.date + " 기록에 점수가 " + Stats.scoredCount(old) + "경기 들어 있습니다. 새 대진을 만들면 그 점수가 지워집니다.");
+    if (ask.length && !window.confirm(ask.join("\n") + " 새로 만들까요?")) return;
+    var record = !!state.groupId;                 // 지난 날짜인데 기록이 없으면 저장할지 묻는다 (Q8)
+    if (record && !old && s.date < todayStr()) record = window.confirm(s.date + "은 지난 날짜입니다. 그날 기록으로 저장할까요? [취소]하면 저장하지 않고 보기만 합니다");
     $("set-seed").value = seed;
     state.settings = s;
     var info = infoNow();
@@ -1231,8 +1241,6 @@
       var st = search.step(STEP_BUDGET_MS);
       var pct = Math.max(st.found / Scheduler.SOLUTIONS_TO_COMPARE, st.tries / st.maxTries) * 100;
       $("run-progress").value = Math.min(100, pct);
-      $("run-text").textContent = "대진을 찾는 중입니다… " + st.M + "경기로 시도" + (st.relaxing ? "(2연속 차이를 허용해 다시)" : "") + " · 조건에 맞는 대진 " + st.found + "/" + Scheduler.SOLUTIONS_TO_COMPARE +
-        "개 · 시도 " + st.tries + "회 (대진 번호 " + seed + ")";
       if (st.done) finish(search.result());
       else setTimeout(tick, 0);
     }
@@ -1245,6 +1253,8 @@
       if (!res) return;
       if (!res.ok) return showFailure(res, roster, s, seed);
       buildResult(res, roster, s, seed, info);
+      if (td && td.date === todayStr() && td.current.info && td.current.info.groupId !== state.groupId) ensureRecord(td);   // W2-1b에서 만들어 기록이 없던 다른 모임의 대진
+      if (record) recordResult(keep ? Store.scoresOf(old) : []);
       // 오늘 대진으로 저장 (재편성 기록은 지움, Q1)
       saveToday({ format: TODAY_FORMAT, appVersion: Scheduler.SCHEDULER_VERSION, date: s.date,
         settings: { start: s.start, end: s.end, minutes: s.minutes, courts: s.courts, maxGames: s.maxGames },
@@ -1258,13 +1268,16 @@
     setTimeout(tick, 0);
   }
 
-  // 안내 내용은 advice.js가 고른다 (생성 코드와 분리)
+  // 안내 내용은 advice.js가 고른다 (생성 코드와 분리). 규칙을 설명하는 글은 여기서 쉬운 말로 바꿔 보인다 (8.3)
+  var FAIL_TITLE = "대진을 만들지 못했습니다.";
+  var FAIL_TEXT = { P: "남녀 인원이 맞지 않아 만들 수 없었습니다.", T: "조건에 맞는 대진을 찾지 못했습니다." };
+  var REST_FAIL_TEXT = { P: FAIL_TEXT.P, T: "지난 경기를 그대로 두고 남은 대진을 찾지 못했습니다." };
   function showFailure(res, roster, s, seed) {
     var adv = Advice.forFailure(roster, Object.assign({ seed: seed }, s), res);
     var box = $("run-fail");
     clear(box);
-    box.appendChild(el("b", { text: adv.title }));
-    box.appendChild(el("p", { text: adv.intro.text }));
+    box.appendChild(el("b", { text: FAIL_TITLE }));
+    box.appendChild(el("p", { text: FAIL_TEXT[adv.intro.kind] || adv.intro.text }));
     var ul = el("ul");
     adv.items.forEach(function (it) { ul.appendChild(el("li", { "data-kind": it.kind, text: it.text })); });
     box.appendChild(el("p", { text: "바꿔 볼 항목:" }));
@@ -1445,21 +1458,16 @@
     var empty = full - R.rows.length;
     if (R.rest) {
       if (R.M < R.upper) {
-        red.appendChild(el("p", null, [el("b", { text: "남은 시간을 모두 채우는 대진을 찾지 못해 남은 경기를 " + R.M + "경기로 만들었습니다(계산한 최대 " + R.upper + "경기)." })]));
+        red.appendChild(el("p", null, [el("b", { text: "남은 시간을 모두 채우는 대진을 찾지 못해 남은 경기를 " + R.M + "경기로 만들었습니다(빈 코트 " + empty + "칸)." })]));
       }
     } else if (R.M < R.upper) {
-      var why = R.reductions.map(function (r) { return r.reason; });
       red.appendChild(el("p", null, [el("b", { text: "코트를 모두 채우는 대진을 찾지 못해 " + R.M + "경기로 만들었습니다(빈 코트 " + empty + "칸)." })]));
-      red.appendChild(el("p", { class: "hint", text: "계산한 최대 " + R.upper + "경기에서 줄인 이유: " +
-        (why.indexOf("search") >= 0 ? "규칙을 모두 지키는 대진을 찾지 못함" : "") +
-        (why.indexOf("search") >= 0 && why.indexOf("parity") >= 0 ? ", " : "") +
-        (why.indexOf("parity") >= 0 ? "남자·여자 출전 합을 짝수로 맞춤" : "") + "." }));
     }
     if (!R.rest && R.upper < full) {
       var pl = { ub: Object.assign({ M: R.upper }, R.ub), parityDrops: R.reductions.filter(function (r) { return r.reason === "parity" && r.from > R.M && R.M === r.to; }).map(function (r) { return r.from; }) };
       var why2 = emptyReasons(pl, s);
       if (why2.length) {
-        red.appendChild(el("p", { text: "코트 " + full + "칸 중 " + (full - R.upper) + "칸은 계산으로 비게 됩니다:" }));
+        red.appendChild(el("p", { text: "코트 " + full + "칸 중 " + (full - R.upper) + "칸이 비는 이유:" }));
         why2.forEach(function (w) { red.appendChild(el("p", { class: "hint", text: "· " + w })); });
       }
     }
@@ -1468,47 +1476,30 @@
 
     renderCheck(R);
 
-    // 참여 구간이 다른 사람 표 (참가·퇴장·몫·실제)
+    // 참여 구간이 다른 사람 표 (참가·퇴장·경기 수)
     var ivBox = $("result-iv");
     clear(ivBox);
     var diff = R.people.filter(function (p) { return p.late || p.early; });
     if (R.rest) {
       // 지금까지 g0 + 남은 r = 하루 합계 (변동이 있는 사람·남은 경기 0인 사람을 먼저)
       ivBox.appendChild(el("p", null, [el("b", { text: "사람별 경기 수 (지금까지 + 남은 = 하루 합계)" })]));
-      ivBox.appendChild(restTable(R.people, R.meta.rest.lambda, gamesOfRows(R.rest.baseRows)));
+      ivBox.appendChild(restTable(R.people, gamesOfRows(R.rest.baseRows)));
       ivBox.hidden = false;
     } else if (diff.length) {
       ivBox.appendChild(el("p", null, [el("b", { text: "늦게 오거나 일찍 가는 사람 " + diff.length + "명" })]));
       var lt = el("table");
-      lt.appendChild(el("tr", null, ["이름", "참가", "퇴장", "참여 시간대", "몫", "실제"].map(function (h) { return el("th", { text: h }); })));
+      lt.appendChild(el("tr", null, ["이름", "참가", "퇴장", "참여 시간대", "경기 수"].map(function (h) { return el("th", { text: h }); })));
       diff.slice().sort(function (a, b) { return (a.f - b.f) || (a.l - b.l); }).forEach(function (p) {
-        lt.appendChild(el("tr", null, [p.name, p.arrivalShown, p.leaveShown, p.m + "개", p.q.toFixed(2), p.games + "경기"].map(function (v) { return el("td", { text: String(v) }); })));
+        lt.appendChild(el("tr", null, [p.name, p.arrivalShown, p.leaveShown, p.m + "개", p.games + "경기"].map(function (v) { return el("td", { text: String(v) }); })));
       });
       ivBox.appendChild(el("div", { class: "table-wrap" }, [lt]));
-      ivBox.appendChild(el("p", { class: "hint", text: "몫 = 출전 자리(4 × 총 경기 수)를 참여 시간대 수에 비례해 나눈 값. 실제 경기 수는 몫의 내림 또는 올림입니다." }));
     }
     if (!R.rest) ivBox.hidden = !diff.length;
 
-    renderGrid();
     renderMineOptions();
     setResultTab("grid");
     $("result-error").textContent = "";
     $("kakao-result").hidden = true;
-  }
-
-  // 규칙 점검 (8절 개정 11): 모두 통과면 한 줄(누르면 펼침), 위반이 있으면 위반 항목만 + 펼치면 전체. 완화했으면 참고 한 줄
-  function checkTable(items) {
-    var t = el("table", { class: "check" });
-    t.appendChild(el("tr", null, ["항목", "내용", "위반", "판정"].map(function (h) { return el("th", { text: h }); })));
-    items.forEach(function (it) {
-      var note = it.relaxNote && it.count === 0;
-      t.appendChild(el("tr", null, [
-        el("td", { text: it.code }), el("td", { class: "left", text: it.item }),
-        el("td", { text: String(it.count) }),
-        el("td", { class: it.count ? "fail" : note ? "note" : "pass", text: it.count ? "실패" : note ? "참고" : "통과" })
-      ]));
-    });
-    return el("div", { class: "table-wrap" }, [t]);
   }
 
   // 2연속 차이 (ⓗ, 재편성은 ⓗ′) — 자기 점검이 다시 센 값
@@ -1517,25 +1508,33 @@
     return it ? it.gap : 0;
   }
 
+  // 규칙 점검 (8.3): 통과면 한 줄만(펼치지 않음), 위반이 있으면 위반한 것만 쉬운 말로. 항목 전체는 Excel의 '앱 자기 점검'에 있다
+  var CHECK_TEXT = { "ⓐ": "같은 시간에 두 번 들어간 사람", "ⓑ": "쉬지 못하고 이어서 뛰는 사람", "ⓒ": "같은 파트너를 다시 만나는 팀", "ⓓ": "경기 수가 맞지 않는 사람",
+    "ⓔ": "경기 종류가 맞지 않는 경기", "ⓕ": "두 팀의 급수가 맞지 않는 경기", "ⓖ": "오기 전이나 간 뒤의 경기", "ⓗ": "이어서 뛰는 횟수가 고르지 않음", "ⓘ": "이미 진행된 경기가 바뀜" };
+
+  // checker.js의 상세 → 화면 글: 몫·급수 합 숫자는 빼고, "#5"는 그 경기의 시각·코트로
+  function checkDetail(R, it) {
+    return it.detail.replace(/, 몫 [\d.]+/g, "").replace(/(\d\d:\d\d)\|(\d+)\|([^|]+)\|([^|]+)\|[^,|]+/g, "$1 코트 $2 $3 : $4").replace(/#(\d+)(\([^)]*\))?/g, function (all, no) {
+      var r = R.rows[Number(no) - 1];
+      return r ? r.time + " 코트 " + r.court : all;
+    });
+  }
+
   function renderCheck(R) {
     var chk = $("result-check");
     clear(chk);
-    var ok = R.check.total === 0;
-    var hint = el("p", { class: "hint", text: "점검은 대진을 만든 코드와 따로 만든 코드(checker.js)가 명단과 대진표를 다시 읽어 셉니다." });
-    if (ok) {
-      chk.appendChild(el("details", { class: "check-all" }, [el("summary", null, [el("b", { text: "✓ 규칙 점검 모두 통과" })]), checkTable(R.check.items), hint]));
-    } else {
-      chk.appendChild(el("p", null, [el("b", { class: "fail-text", text: "규칙 점검: 위반 " + R.check.total + "건 — 이 대진표는 쓰지 마세요" })]));
-      chk.appendChild(checkTable(R.check.items.filter(function (it) { return it.count > 0; })));
-      chk.appendChild(el("details", { class: "check-all" }, [el("summary", { text: "전체 항목 보기" }), checkTable(R.check.items), hint]));
-    }
-    if (R.check.relaxNote) chk.appendChild(el("p", { class: "late-line", id: "result-relax-note", text: "참고: 코트를 채우려고 2연속 차이 " + R.check.relaxNote + " 허용" }));
+    if (R.check.total === 0) { chk.appendChild(el("p", { class: "check-ok" }, [el("b", { text: "✓ 규칙 점검 통과" })])); return; }
+    chk.appendChild(el("p", null, [el("b", { class: "fail-text", text: "규칙 점검: 위반 " + R.check.total + "건 — 이 대진표는 쓰지 마세요" })]));
+    var ul = el("ul", { class: "warn-lines" });
+    R.check.items.filter(function (it) { return it.count > 0; }).forEach(function (it) {
+      ul.appendChild(el("li", { text: CHECK_TEXT[it.code.charAt(0)] + " (" + it.count + "건): " + checkDetail(R, it) }));
+    });
+    chk.appendChild(ul);
   }
 
-  function renderGrid() {
-    var R = state.result;
-    var s = R.settings;
-    var box = $("rtab-grid");
+  function renderGrid(box, R, day) {
+    var s = R.settings, score = {};
+    if (day) day.games.forEach(function (g) { if (Stats.hasScore(g)) score[g[0] + ":" + g[1]] = [g[7], g[8]]; });
     clear(box);
     var t = el("table", { class: "grid" });
     var head = el("tr", null, [el("th", { text: "시간" })]);
@@ -1553,13 +1552,13 @@
         tr.appendChild(el("td", { class: "noslot", colspan: String(s.courts), text: "이 시간에는 경기 없음" }));
       } else {
         for (c = 1; c <= s.courts; c++) {
-          var m = bySlot[slot + ":" + c];
+          var m = bySlot[slot + ":" + c], sc = m && score[slot + ":" + c];
           if (m) {
             tr.appendChild(el("td", { class: "match t-" + m.type }, [
               el("div", { class: "kind", text: m.type }),
-              el("div", { text: m.show1.join(" · ") }),
-              el("div", { class: "vs", text: "vs" }),
-              el("div", { text: m.show2.join(" · ") })
+              el("div", { class: sc && sc[0] > sc[1] ? "win" : "", text: m.show1.join(" · ") }),
+              el("div", { class: sc ? "vs score" : "vs", text: sc ? sc[0] + " : " + sc[1] : "vs" }),
+              el("div", { class: sc && sc[1] > sc[0] ? "win" : "", text: m.show2.join(" · ") })
             ]));
           } else {
             tr.appendChild(el("td", { class: "empty", text: "(빈 코트)" }));
@@ -1599,7 +1598,7 @@
     box.appendChild(el("p", null, [el("b", { text: name }), " 님은 " + mine.length + "경기입니다." + (p.doubles ? " (2연속 " + p.doubles + "회)" : "")]));
     if (R.rest) box.appendChild(el("p", { class: "late-line", text: "지금까지 " + p.g0 + "경기 + 남은 " + p.r + "경기 = 하루 " + (p.g0 + p.r) + "경기" +
       (p.change !== "same" ? " · " + CHANGE_LABEL[p.change === "absent-played" ? "absent" : p.change] : "") }));
-    if (p.late || p.early) box.appendChild(el("p", { class: "late-line", text: "참여 " + intervalLabel(s, p.f, p.l) + " (참가 " + p.arrivalShown + " · 퇴장 " + p.leaveShown + ") · 몫 " + p.q.toFixed(2) + "경기" }));
+    if (p.late || p.early) box.appendChild(el("p", { class: "late-line", text: "참여 " + intervalLabel(s, p.f, p.l) + " (참가 " + p.arrivalShown + " · 퇴장 " + p.leaveShown + ")" }));
     var t = el("table");
     t.appendChild(el("tr", null, ["시간", "코트", "파트너", "상대", "종류"].map(function (h) { return el("th", { text: h }); })));
     mine.forEach(function (r) {
@@ -1619,17 +1618,255 @@
   }
 
   function setResultTab(tab) {
+    state.rtab = tab;
+    if (!state.result) return;
+    if (tab === "grid") renderGrid($("rtab-grid"), state.result, dayOfResult(state.result));
+    if (tab === "score") renderResultScores();
+    else clear($("rtab-score"));
     document.querySelectorAll("[data-rtab]").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-rtab") === tab);
     });
     $("rtab-grid").hidden = tab !== "grid";
     $("rtab-mine").hidden = tab !== "mine";
+    $("rtab-score").hidden = tab !== "score";
+  }
+
+  // ── 하루 기록과 점수 입력 (개정 18, 8.2.1–8.2.2, _work\plan_w2_2.md 3.2–3.3) ─────────
+  function plainSettings(s) { return { start: s.start, end: s.end, minutes: s.minutes, courts: s.courts, maxGames: s.maxGames || null }; }
+  function plainPeople(roster, s, guests) {
+    return roster.map(function (p) {
+      return [p.name, p.gender, p.grade, !p.arrival || p.arrival === s.start ? "" : p.arrival, !p.leave || p.leave === s.end ? "" : p.leave, guests.indexOf(p.name) >= 0 ? 1 : 0];
+    });
+  }
+
+  // 결과 → 하루 기록 (점수 없이)
+  function recordOf(R) {
+    var no = {};
+    R.roster.forEach(function (p, i) { no[p.name] = i; });
+    return { date: R.settings.date, seed: String(R.seed), version: R.version, settings: plainSettings(R.settings), rest: R.rest ? { n: R.rest.n, T: R.rest.T } : null,
+      people: plainPeople(R.roster, R.settings, R.info ? R.info.guests : []),
+      games: R.rows.map(function (r) { return [r.slot, r.court, r.type].concat(r.t1.concat(r.t2).map(function (n) { return no[n]; }), [null, null]); }) };
+  }
+
+  // 기록이 이 명단·설정·번호·앱 버전으로 만든 (재편성하지 않은) 대진인지. 게스트 표시만 다른 것은 같은 대진
+  function sameInput(day, roster, s, seed) {
+    var five = function (list) { return JSON.stringify(list.map(function (p) { return p.slice(0, 5); })); };
+    return !day.rest && day.seed === seed && day.version === Scheduler.SCHEDULER_VERSION &&
+      JSON.stringify(plainSettings(day.settings)) === JSON.stringify(plainSettings(s)) && five(day.people) === five(plainPeople(roster, s, []));
+  }
+
+  // 화면의 대진과 저장된 기록이 같은 대진일 때만 그날 기록 (다른 창에서 새로 만들었거나 보기만 하는 대진이면 null)
+  function dayOfResult(R) {
+    var d = R && state.groupId ? Store.day(state.groupId, R.settings.date) : null;
+    return d && d.seed === String(R.seed) && JSON.stringify(plainSettings(d.settings)) === JSON.stringify(plainSettings(R.settings)) && Store.sameGames(d, R.rows) ? d : null;
+  }
+
+  // 지금 결과를 그날 기록으로. scores: 옮겨 적을 점수 (네 사람이 같은 경기에만 붙는다)
+  function recordResult(scores) {
+    var d = recordOf(state.result), old = Store.day(state.groupId, d.date);
+    Store.putScores(d, scores);
+    if (JSON.stringify(d) !== JSON.stringify(old)) report(Store.saveDay(state.groupId, d));
+  }
+
+  // 오늘 대진에 기록이 없으면(W2-1b에서 만든 대진) 만든다
+  function ensureRecord(td) {
+    var info = td.current.info;
+    if (info && Store.byId(info.groupId) && !Store.day(info.groupId, td.date)) report(Store.saveDay(info.groupId, recordOf(resultFromToday(td))));
+  }
+
+  function renderResultScores() {
+    var R = state.result, box = $("rtab-score"), day = dayOfResult(R);
+    clear(box);
+    if (day) { renderScores(box, state.groupId, day, R); return; }
+    box.appendChild(el("p", { class: "hint", text: !state.groupId ? "모임이 없는 대진이라 점수를 넣을 수 없습니다." :
+      Store.day(state.groupId, R.settings.date) ? "저장된 기록과 다른 대진입니다. 점수는 저장된 기록에만 넣을 수 있습니다." : "기록으로 저장하지 않은 대진입니다. 보기만 할 수 있습니다." }));
+  }
+
+  /*
+   * 경기마다 점수 칸 두 개. 두 칸이 차고 서로 다르면 치는 즉시 저장하고, 아니면 점수 없음(저장된 것도 지움, Q7).
+   * 치는 동안 목록을 다시 그리지 않는다 — 그 줄과 위쪽 숫자만 바꾼다(초점·키보드·화면 위치 유지). ⚠는 줄 머리에 두어 높이가 변하지 않게
+   */
+  function renderScores(box, gid, day, R) {
+    var count = el("p", { class: "score-count", role: "status" }), inputs = [], lines = [], lastTime = null;
+    box.appendChild(count);
+    if (IN_KAKAO) box.appendChild(el("p", { class: "hint", text: "카톡 안에서 넣은 점수는 삼성 인터넷·Chrome에는 보이지 않습니다" }));
+    function paintCount() { count.textContent = "점수 입력 " + lines.filter(function (x) { return x.saved; }).length + " / " + lines.length + "경기"; }
+
+    R.rows.forEach(function (r, i) {
+      var g = day.games[i], x = { r: r, saved: Stats.hasScore(g) ? [g[7], g[8]] : null, failed: false };
+      if (r.time !== lastTime) { box.appendChild(el("h3", { class: "score-time", text: r.time })); lastTime = r.time; }
+      x.note = el("span", { class: "score-note" });
+      x.names = [r.show1, r.show2].map(function (t) { return el("div", { class: "score-team" }, t.map(function (n) { return el("span", { text: n }); })); });
+      x.inputs = [0, 1].map(function (k) {
+        var inp = el("input", { type: "text", inputmode: "numeric", pattern: "[0-9]*", maxlength: "2", autocomplete: "off", enterkeyhint: "next", class: "score",
+          "aria-label": r.time + " 코트 " + r.court + " " + (k ? r.show2 : r.show1).join("·") + " 점수" });
+        inp.value = x.saved ? String(x.saved[k]) : "";
+        inp.addEventListener("focus", function () { inp.select(); showScore(inp); });
+        inp.addEventListener("click", function () { inp.select(); });
+        inp.addEventListener("input", function () {
+          var v = inp.value.replace(/\D/g, "").slice(0, 2);
+          if (v !== inp.value) inp.value = v;
+          commit(x, false);
+          if (v.length === 2 && !x.same) { var n = inputs[inputs.indexOf(inp) + 1]; if (n && n.value === "") n.focus(); }
+        });
+        inp.addEventListener("blur", function () { if (inp.value !== "") inp.value = String(Number(inp.value)); commit(x, true); });
+        inp.addEventListener("keydown", function (e) {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          var n = inputs[inputs.indexOf(inp) + 1];
+          if (n) n.focus(); else inp.blur();
+        });
+        inputs.push(inp);
+        return inp;
+      });
+      lines.push(x);
+      box.appendChild(el("div", { class: "score-line", "data-no": String(r.no) }, [
+        el("p", { class: "score-head" }, ["코트 " + r.court + " · " + r.type, x.note]),
+        el("div", { class: "score-row" }, [x.names[0], x.inputs[0], el("span", { class: "score-colon", text: ":" }), x.inputs[1], x.names[1]])
+      ]));
+      paint(x);
+    });
+    paintCount();
+
+    // left: 칸을 떠남 — 같은 점수 ⚠는 두 자리를 다 쳤거나 칸을 떠날 때만 (21:2 → 21:21 → … 치는 중에 깜박이지 않게)
+    function commit(x, left) {
+      var v = x.inputs.map(function (i) { return i.value; }), full = v[0] !== "" && v[1] !== "";
+      var a = Number(v[0]), b = Number(v[1]), want = full && a !== b ? [a, b] : null;
+      if (String(want) !== String(x.saved)) {
+        var res = Store.setScore(gid, day.date, x.r.slot, x.r.court, x.r.t1.concat(x.r.t2), want ? a : null, want ? b : null);
+        x.failed = !report(res);
+        if (res.ok) x.saved = want;
+      } else x.failed = false;
+      if (!full || a !== b) x.same = false;
+      else if (left || (v[0].length === 2 && v[1].length === 2)) x.same = true;
+      paint(x);
+      paintCount();
+    }
+    function paint(x) {
+      x.note.textContent = x.failed ? "저장 안 됨" : x.same ? "⚠ 같은 점수" : "";
+      x.names[0].classList.toggle("win", !!x.saved && x.saved[0] > x.saved[1]);
+      x.names[1].classList.toggle("win", !!x.saved && x.saved[1] > x.saved[0]);
+    }
+  }
+
+  // 누른 점수 줄이 키보드나 위에 붙은 숫자 줄에 가려졌을 때만 보이는 만큼 움직인다. 키보드가 창 높이를 줄이지 않는 브라우저도 있어 실제로 보이는 높이를 쓴다
+  function showScore(inp) {
+    var vv = window.visualViewport, top = vv ? vv.offsetTop : 0, bottom = top + (vv ? vv.height : window.innerHeight);
+    var line = inp.parentNode.parentNode, r = line.getBoundingClientRect(), head = line.parentNode.querySelector(".score-count").offsetHeight;
+    var over = r.top < top + head + 4 ? r.top - top - head - 4 : Math.max(0, r.bottom + 8 - bottom);
+    if (over) window.scrollBy(0, over);
+  }
+  function onViewResize() {
+    var a = document.activeElement;
+    if (a && a.classList.contains("score")) showScore(a);
+  }
+
+  // ── 하루 통계 (8.2.3): ④ [오늘 통계], 지난 기록의 [이 날 통계] ─────────────
+  var dv = null;            // {gid, date, from: "result" | "past", tab}
+
+  function openDay(gid, date, from) { dv = { gid: gid, date: date, from: from, tab: Stats.ALL }; renderDay(); show("day"); }
+
+  // 탭 줄. key: 단추에 붙일 data- 이름
+  function tabBar(values, on, key, pick) {
+    return el("div", { class: "tabs", role: "tablist" }, values.map(function (v) {
+      var x = Array.isArray(v) ? v : [v, v], attrs = { type: "button", role: "tab", class: x[0] === on ? "active" : "", text: x[1], "aria-selected": x[0] === on ? "true" : "false" };
+      attrs["data-" + key] = x[0];
+      var b = el("button", attrs);
+      b.addEventListener("click", function () { keepScroll(function () { pick(x[0]); }); });
+      return b;
+    }));
+  }
+
+  function renderDay() {
+    var box = $("day-body"), day = Store.day(dv.gid, dv.date), g = Store.byId(dv.gid);
+    clear(box);
+    if (!day || !g) return;
+    var title = day.date === todayStr() ? "오늘 통계" : "하루 통계", rows = Stats.dayRows(day, dv.tab);
+    var base = "입력 " + Stats.scoredCount(day) + " / " + day.games.length + "경기 기준";
+    box.appendChild(el("h2", { class: "view-title", text: title }));
+    box.appendChild(el("p", { text: g.name + " · " + dateLabel(day.date) }));
+    box.appendChild(el("p", { class: "summary-line", text: base }));
+    box.appendChild(tabBar(Stats.dayTabs(day), dv.tab, "grade", function (t) { dv.tab = t; renderDay(); }));
+    var t = el("table", { class: "stats-table" });
+    t.appendChild(el("tr", null, ["순위", "이름", "급수", "경기", "승", "패", "승률", "득점", "실점", "득실차"].map(function (h) { return el("th", { text: h }); })));
+    rows.forEach(function (x) {
+      var name = el("td", { class: "left" }, [x.name].concat(x.guest ? [el("span", { class: "tag", text: "게스트" })] : []));
+      t.appendChild(el("tr", null, [el("td", { text: x.rank === null ? "–" : String(x.rank) }), name].concat(
+        [x.grade, x.games, x.win, x.loss, Stats.pct(x), x.pf, x.pa, Stats.signed(x.diff)].map(function (v) { return el("td", { text: String(v) }); }))));
+    });
+    box.appendChild(rows.length ? el("div", { class: "table-wrap" }, [t]) : el("p", { class: "hint", text: "이 급수의 참가자가 없습니다." }));
+    var err = el("p", { class: "error" }), note = el("div");
+    var img = el("button", { type: "button", class: "primary", "data-act": "day-image", text: "이미지 공유" });
+    img.addEventListener("click", function () {
+      sharePng(function () {
+        return ScheduleImage.statsBlob({ title: title + " — " + dv.tab, sub: g.name + " · " + dateLabel(day.date), base: base,
+          rows: rows.map(function (x) { return [x.rank === null ? "–" : String(x.rank), x.name + (x.guest ? " (게스트)" : ""), x.grade, x.games, x.win, x.loss, Stats.pct(x), Stats.signed(x.diff)].map(String); }) });
+      }, "통계_" + Store.safeName(g.name) + "_" + day.date.replace(/-/g, "") + "_" + dv.tab + ".png", "배드민턴 통계", err, note);
+    });
+    var back = el("button", { type: "button", "data-act": "day-back", text: dv.from === "result" ? "결과로" : "지난 기록으로" });
+    back.addEventListener("click", function () { if (dv.from === "result") show("result"); else show("past"); });
+    box.appendChild(el("div", { class: "actions" }, [back, img]));
+    box.appendChild(note);
+    box.appendChild(err);
+  }
+
+  // ── 지난 기록 열기 (8.2.5): 점수 입력이 먼저, 재편성·새 번호·Excel은 없다 ───────────
+  var pv = null;            // {gid, date, R, tab: "score" | "grid", ask: 0 | 1 | 2}
+
+  function openPast(gid, date) {
+    var d = Store.day(gid, date), g = Store.byId(gid);
+    if (!d || !g) return;
+    var R = makeResult({ settings: Object.assign({ date: d.date }, d.settings), seed: d.seed, version: d.version, meta: {}, rest: null,
+      roster: d.people.map(function (p) { return { name: p[0], gender: p[1], grade: p[2], arrival: p[3], leave: p[4] }; }),
+      rows: d.games.map(function (x) { var n = Store.gameNames(d, x); return { slot: x[0], court: x[1], type: x[2], t1: n.slice(0, 2), t2: n.slice(2) }; }) });
+    R.rest = d.rest;                    // 회색 "진행됨" 표시에만 쓴다
+    pv = { gid: gid, date: date, R: R, tab: "score", ask: 0 };
+    renderPast();
+    show("past");
+  }
+
+  function renderPast() {
+    var box = $("past-body"), day = Store.day(pv.gid, pv.date), g = Store.byId(pv.gid);
+    clear(box);
+    if (!day || !g) return;
+    box.appendChild(el("h2", { class: "view-title", text: "지난 기록 · " + dateLabel(day.date) }));
+    box.appendChild(el("p", { text: g.name + " · 참가 " + day.people.length + "명 · 대진 번호 " + day.seed + (day.rest ? " · 재편성 " + day.rest.n + "회" : "") }));
+    box.appendChild(tabBar([["score", "점수 입력"], ["grid", "전체 대진표"]], pv.tab, "ptab", function (t) { pv.tab = t; renderPast(); }));
+    var body = el("div", pv.tab === "grid" ? { class: "table-wrap" } : null);
+    box.appendChild(body);
+    if (pv.tab === "grid") renderGrid(body, pv.R, day); else renderScores(body, pv.gid, day, pv.R);
+    function button(text, act, fn, cls) { var b = el("button", { type: "button", "data-act": act, class: cls || "", text: text }); b.addEventListener("click", fn); return b; }
+    function ask(n) { return function () { keepScroll(function () { pv.ask = n; renderPast(); }); }; }
+    if (pv.ask) {
+      var td = loadToday(), n = Stats.scoredCount(day), too = isTodayOf(td, pv.gid, pv.date);
+      box.appendChild(el("div", { class: "warn-box", "data-box": "day-remove" }, pv.ask === 1 ? [
+        el("p", null, [el("b", { text: dateLabel(day.date) + " 기록(" + day.games.length + "경기, 점수 " + n + "경기)을 지웁니다." }),
+          " 모임 횟수와 통계에서 빠집니다." + (too ? " 이날의 오늘 대진도 함께 지워져 [진행 중 변경]을 할 수 없습니다." : "")]),
+        el("div", { class: "row" }, [button("지우기로 계속", "day-remove-next", ask(2)), button("그만두기", "day-remove-no", ask(0))])
+      ] : [
+        el("p", null, [el("b", { text: "정말 지울까요? 이 기기에서는 되돌릴 수 없습니다." })]),
+        el("div", { class: "row" }, [button(day.date + " 기록 지우기", "day-remove-yes", removePast), button("그만두기", "day-remove-no", ask(0))])
+      ]));
+    }
+    box.appendChild(el("div", { class: "actions wrap" }, [
+      button("목록으로", "past-back", function () { Club.openStats(true); }), button("이 날 통계", "past-day", function () { openDay(pv.gid, pv.date, "past"); }, "primary"),
+      button("이 날 기록 지우기", "day-remove", ask(1))]));
+  }
+
+  function isTodayOf(td, gid, date) { return !!td && td.date === date && !!td.current.info && td.current.info.groupId === gid; }
+
+  function removePast() {
+    if (!report(Store.removeDay(pv.gid, pv.date))) return;
+    if (isTodayOf(loadToday(), pv.gid, pv.date)) { try { window.localStorage.removeItem(TODAY_KEY); } catch (e) { /* 방금 쓴 저장소 */ } }
+    if (isTodayOf(state.today, pv.gid, pv.date)) state.today = null;
+    if (state.result && state.groupId === pv.gid && state.result.settings.date === pv.date) state.result = null;   // 화면에 남은 그날 대진도
+    Club.openStats(true);
   }
 
   // ── 진행 중 재편성 (6.8, 8.1, plan_w7.md 2.9) ─────────────────────
   function fracNum(x) { return x && x.d ? x.n / x.d : 0; }
 
-  // 화면·Excel에 보일 때만 약분 (계산은 scheduler.js의 분자/분모 그대로)
+  // Excel에 보일 때만 약분 (계산은 scheduler.js의 분자/분모 그대로)
   function fracText(x) {
     if (!x || !x.d) return "-";
     var a = Math.abs(x.n), b = x.d;
@@ -1672,9 +1909,9 @@
    * 개정 12: view({showAll})를 주면 고른 보기를 거기에 둔다 — 입력 중 미리보기를 다시 그려도 보기가 유지되게(결함 고침)
    * 개정 13 (W7c 1절 (나)): [바뀐 사람만]은 변동을 넣은 사람 + "또는" 범위 **전체가** 바탕과 다른 사람. 범위 안에 바탕 값이 든 사람은
    * 빼고 표 아래 "N명은 한 경기 달라질 수 있습니다" 한 줄. 결과 표는 alt가 없으므로(정수) 실제로 하루 합계가 달라진 사람
-   * people: [{name, change, g0, rho, r, alt: null | [lo, hi]}]
+   * people: [{name, change, g0, r, alt: null | [lo, hi]}]
    */
-  function restTable(people, lambda, baseGames, view) {
+  function restTable(people, baseGames, view) {
     var order = people.slice().sort(function (a, b) {
       var ka = a.change !== "same" ? 0 : (a.r === 0 ? 1 : 2), kb = b.change !== "same" ? 0 : (b.r === 0 ? 1 : 2);
       return (ka - kb) || cmpName(a.name, b.name);
@@ -1701,22 +1938,20 @@
         wrap.appendChild(el("p", { class: "rest-none", text: "경기 수가 바뀐 사람이 없습니다." }));
       } else {
         var t = el("table", { class: "rest-people" });
-        t.appendChild(el("tr", null, ["이름", "변동", "지금까지", "남은 몫", "남은", "하루 합계"].map(function (h) { return el("th", { text: h }); })));
+        t.appendChild(el("tr", null, ["이름", "변동", "지금까지", "남은", "하루 합계"].map(function (h) { return el("th", { text: h }); })));
         list.forEach(function (p) {
           var ch = p.change === "absent-played" ? "불참(지난 경기 그대로)" : CHANGE_LABEL[p.change] || "그대로";
           var rTxt = p.alt ? p.alt[0] + " 또는 " + p.alt[1] + "경기" : p.r + "경기";
           var dTxt = p.alt ? (p.g0 + p.alt[0]) + " 또는 " + (p.g0 + p.alt[1]) + "경기" : (p.g0 + p.r) + "경기";
           t.appendChild(el("tr", p.change !== "same" ? { class: "changed" } : null,
-            [p.name, ch, p.g0 + "경기", p.rho.toFixed(2), rTxt, dTxt].map(function (v) { return el("td", { text: String(v) }); })));
+            [p.name, ch, p.g0 + "경기", rTxt, dTxt].map(function (v) { return el("td", { text: String(v) }); })));
         });
         wrap.appendChild(el("div", { class: "table-wrap" }, [t]));
       }
       if (!showAll && maybeN) wrap.appendChild(el("p", { class: "rest-maybe", text: maybeN + "명은 한 경기 달라질 수 있습니다" }));
       if (!showAll) wrap.appendChild(el("p", { class: "hint", text: "변동을 넣은 사람과 하루 경기 수가 바탕 대진과 확실히 달라지는 사람만 보입니다." }));
       wrap.appendChild(el("div", { class: "row" }, [btn]));
-      if (people.some(function (p) { return p.alt; })) wrap.appendChild(el("p", { class: "hint", text: "‘또는’은 같은 몫인 사람 중 누가 한 경기 더 할지 대진을 만들 때 정해집니다." }));
-      if (lambda) wrap.appendChild(el("p", { class: "hint", text: "남은 몫 = λ × 참여 시간대 수 − 지금까지 경기 (0 이상, 할 수 있는 최대 이하). λ = " +
-        fracText(lambda) + " ≈ " + fracNum(lambda).toFixed(3) + " (참여 시간대 1칸당 경기 수, 모두에게 같음)" }));
+      if (people.some(function (p) { return p.alt; })) wrap.appendChild(el("p", { class: "hint", text: "‘또는’은 대진을 만들 때 정해집니다." }));
     }
     draw();
     return wrap;
@@ -2247,7 +2482,7 @@
     var S = R.S, full = s.courts * (S - T - 1);
     if (!pl.ok) {
       box.appendChild(el("p", { class: "error", text: pl.reason === "empty" ? "남은 시간에 경기를 할 수 있는 사람이 4명이 안 됩니다." :
-        "남은 경기에서 남자·여자 출전 합을 짝수로 맞출 수 없습니다." }));
+        "남은 시간에는 남녀 인원이 맞지 않아 대진을 만들 수 없습니다." }));
       return;
     }
     var rest = pl.loads.slice(T + 1);
@@ -2262,9 +2497,9 @@
     if (nt) box.appendChild(el("p", { class: "late-line", text: nt }));
     var alt = tieRanges(pl.quota.q, pl.quota.target);
     var people = pl.roster.map(function (p, i) {
-      return { name: p.name, change: pl.changeOf[p.name] || "same", g0: pl.rp[i].g0, rho: pl.quota.q[i], r: pl.quota.target[i], alt: alt[i] };
+      return { name: p.name, change: pl.changeOf[p.name] || "same", g0: pl.rp[i].g0, r: pl.quota.target[i], alt: alt[i] };
     });
-    box.appendChild(restTable(people, pl.quota.lambda, R.games, state.restForm));   // 고른 보기는 입력 사이에 유지 (개정 12)
+    box.appendChild(restTable(people, R.games, state.restForm));   // 고른 보기는 입력 사이에 유지 (개정 12)
     var dbl = people.some(function (p, i) { return p.r > Math.ceil(pl.rp[i].mRest / 2) || (pl.rp[i].runAtT >= 1 && pl.rp[i].mRest > 0 && p.r >= pl.rp[i].mRest); });
     if (dbl || nt) box.appendChild(el("p", { class: "late-line", text: "남은 시간을 채우려면 일부 참가자가 2연속 경기를 합니다." }));
     box.appendChild(el("p", { class: "hint", text: "실제 대진이 이 값과 다르면 결과 화면에 이유를 보여 드립니다." }));
@@ -2298,6 +2533,9 @@
     var R = again && again.replaceLast ? baseOfLastRound() : state.result, s = R.settings;
     var T = again ? again.T : restT();
     var changes = again ? again.changes : restChanges();
+    var later = scoresNow(function (t) { return t > T; });
+    if (later.length && !(again && again.asked) && !window.confirm(Scheduler.slotTime(s.start, s.minutes, T) + " 뒤의 경기에 점수가 " + later.length +
+      "경기 들어 있습니다. 다시 짜면 그 점수는 지워집니다. 계속할까요?")) return;
     var seed = again ? "" : $("rest-seed").value.trim();
     if (forceNewSeed || !/^\d{6}$/.test(seed)) { do { seed = newSeed(); } while (seed === R.seed || (again && seed === state.result.seed)); }
     var base = { roster: plainRoster(R.roster), rows: plainRows(R.rows), seed: R.seed };
@@ -2320,8 +2558,6 @@
       if (run.cancelled) return finish(null);
       var st = search.step(STEP_BUDGET_MS);
       $("rest-progress").value = Math.min(100, Math.max(st.found / Scheduler.SOLUTIONS_TO_COMPARE, st.tries / st.maxTries) * 100);
-      $("rest-text").textContent = "남은 대진을 찾는 중입니다… 남은 " + st.M + "경기로 시도" + (st.relaxing ? "(2연속 차이를 허용해 다시)" : "") + " · 찾은 대진 " + st.found + "/" + Scheduler.SOLUTIONS_TO_COMPARE +
-        "개 · 시도 " + st.tries + "회 (대진 번호 " + seed + ")";
       if (st.done) finish(search.result());
       else setTimeout(tick, 0);
     }
@@ -2332,11 +2568,12 @@
       if (!state.result) return;                  // 찾는 동안 그 모임이 없어짐
       if (!res) { if (!(again && again.replaceLast)) renderRestPreview(); return; }
       if (!res.ok) {
-        showRestFailure(res, s, { T: T, changes: changes, replaceLast: !!(again && again.replaceLast) });
+        showRestFailure(res, s, { T: T, changes: changes, replaceLast: !!(again && again.replaceLast), asked: true });
         if (!(again && again.replaceLast)) renderRestPreview();
         return;
       }
       var roster = res.roster;
+      var had = dayOfResult(state.result), kept = scoresNow(function (t) { return t <= T; }), lost = scoresNow(function (t) { return t > T; });
       var restMeta = {
         n: round.n, T: T, baseSeed: R.seed, changes: changes, changeOf: res.changeOf,
         g0: byNameMap(roster, res.rp.map(function (p) { return p.g0; })), H: byNameMap(roster, res.rp.map(function (p) { return p.H; })),
@@ -2362,8 +2599,12 @@
       state.result = makeResult({ settings: s, seed: seed, version: res.version, roster: roster, rows: nameRows(res.matches, roster), meta: meta,
         rest: { n: round.n, T: T, baseSeed: R.seed, baseRows: base.rows, history: history }, info: info });
       td.current = currentOf(state.result);
-      td.rounds = (again && again.replaceLast ? td.rounds.slice(0, -1) : td.rounds).concat([{ n: round.n, T: T, baseSeed: R.seed, seed: seed, changes: changes,
-        lambda: res.lambda, Mrest: res.M, version: res.version, relax: relax, before: before }]);
+      // [재편성 취소] 때 되살릴 점수 (Q9). 같은 바탕에서 다시 짠 것이면 바탕의 점수는 앞 회차가 갖고 있다
+      if (again && again.replaceLast) lost = td.rounds[td.rounds.length - 1].lost || [];
+      var newRound = { n: round.n, T: T, baseSeed: R.seed, seed: seed, changes: changes,
+        lambda: res.lambda, Mrest: res.M, version: res.version, relax: relax, before: before };
+      if (lost.length) newRound.lost = lost;
+      td.rounds = (again && again.replaceLast ? td.rounds.slice(0, -1) : td.rounds).concat([newRound]);
       td.appVersion = Scheduler.SCHEDULER_VERSION;
       saveToday(td);
       // ③ 명단·대진 번호도 바뀐 명단으로 (낡은 결과 판정이 맞도록)
@@ -2371,18 +2612,22 @@
       dropDraft();
       $("set-seed").value = seed;
       state.result.snapshot = currentSnapshot();
+      if (had) recordResult(kept);                // 고정 경기의 점수는 그대로, 남은 경기는 새 경기
       renderResult();
       show("result");
     }
     setTimeout(tick, 0);
   }
 
+  // 지금 화면의 대진에 들어 있는 점수 (기록과 같은 대진일 때만). pick: 시간대로 고름
+  function scoresNow(pick) { var d = dayOfResult(state.result); return d ? Store.scoresOf(d, pick) : []; }
+
   function showRestFailure(res, s, again) {
     var adv = Advice.forRestFailure(res, s);
     var box = $("rest-fail");
     clear(box);
     box.appendChild(el("b", { text: adv.title }));
-    box.appendChild(el("p", { text: adv.intro.text }));
+    box.appendChild(el("p", { text: REST_FAIL_TEXT[adv.intro.kind] || adv.intro.text }));
     if (adv.items.length) {
       var ul = el("ul");
       adv.items.forEach(function (it) { ul.appendChild(el("li", { "data-kind": it.kind, text: it.text })); });
@@ -2432,12 +2677,16 @@
   function undoRest() {
     var td = todayData();
     if (!td || !td.rounds.length) return;
-    if (!window.confirm("마지막 진행 중 변경(" + td.rounds.length + "회)을 취소하고 그 전 대진으로 돌아갈까요?")) return;
     var last = td.rounds[td.rounds.length - 1];
+    var had = dayOfResult(state.result), later = scoresNow(function (t) { return t > last.T; });
+    var back = scoresNow(function (t) { return t <= last.T; }).concat(last.lost || []);      // 재편성 때 지워진 점수를 되살린다 (Q9)
+    if (!window.confirm("마지막 진행 중 변경(" + td.rounds.length + "회)을 취소하고 그 전 대진으로 돌아갈까요?" +
+      (later.length ? "\n재편성 뒤에 넣은 점수 " + later.length + "경기는 지워집니다" : ""))) return;
     td.current = last.before;
     td.rounds = td.rounds.slice(0, -1);
     saveToday(td);
     showToday(td);
+    if (had) { recordResult(back); setResultTab(state.rtab); }
   }
 
   // ── Excel 저장 (9절) ───────────────────────────────────
@@ -2658,6 +2907,25 @@
       widths(ws, [6, 12, 60, 14, 14, 10, 10, 10, 14, 16]);
     }
 
+    // 7) 경기 결과 (9절 개정 18): 점수가 하나라도 있을 때만 맨 끝에. 위의 시트들은 그대로
+    var day = dayOfResult(R);
+    if (day && Stats.scoredCount(day)) {
+      ws = wb.addWorksheet("경기 결과", { views: [{ state: "frozen", ySplit: 1 }] });
+      header(ws, ["경기 순서", "시작 시간", "코트 번호", "팀1 선수1", "팀1 선수2", "팀2 선수1", "팀2 선수2", "경기 종류", "팀1 점수", "팀2 점수", "승리"]);
+      R.rows.forEach(function (m, i) {
+        var g = day.games[i], r2 = i + 2;
+        put(ws, r2, 1, m.no);
+        put(ws, r2, 2, m.time, { text: true });
+        put(ws, r2, 3, m.court);
+        m.t1.concat(m.t2).forEach(function (p, j) { put(ws, r2, 4 + j, p, { text: true }); });
+        put(ws, r2, 8, m.type, { fill: XL.type[m.type] });
+        put(ws, r2, 9, g[7]);
+        put(ws, r2, 10, g[8]);
+        put(ws, r2, 11, !Stats.hasScore(g) ? null : g[7] > g[8] ? "팀1" : "팀2");
+      });
+      widths(ws, [10, 10, 10, 12, 12, 12, 12, 10, 10, 10, 8]);
+    }
+
     return wb;
   }
 
@@ -2689,25 +2957,46 @@
 
   // ── 이미지 공유 (8절) ──────────────────────────────────
   // 휴대폰이 파일 공유를 지원하면 공유 창, 아니면 PNG 내려받기
+  function shareBlob(out, name, title) {
+    var file = null;
+    try { file = new File([out.blob], name, { type: "image/png" }); } catch (e) { file = null; }
+    var canShare = false;
+    try { canShare = !!(file && navigator.canShare && navigator.share && navigator.canShare({ files: [file] })); } catch (e) { canShare = false; }
+    if (!canShare) { download(out.blob, name); return; }
+    return navigator.share({ files: [file], title: title }).catch(function (e) {
+      if (e && e.name === "AbortError") return;      // 사용자가 공유 창을 닫음
+      download(out.blob, name);                        // 그 밖의 이유로 공유가 안 되면 내려받기
+    });
+  }
+
   function shareImage() {
     var R = state.result;
     $("result-error").textContent = "";
     if (IN_KAKAO) { showKakaoResult(); return; }   // 카톡 안에서는 공유를 시도하지 않는다 (4.3)
     if (!confirmIfStale("공유")) return;
-    var name = ScheduleImage.fileName(R);
-    ScheduleImage.toPngBlob(R, summaryText(R)).then(function (out) {
-      var file = null;
-      try { file = new File([out.blob], name, { type: "image/png" }); } catch (e) { file = null; }
-      var canShare = false;
-      try { canShare = !!(file && navigator.canShare && navigator.share && navigator.canShare({ files: [file] })); } catch (e) { canShare = false; }
-      if (!canShare) { download(out.blob, name); return; }
-      return navigator.share({ files: [file], title: "배드민턴 대진표" }).catch(function (e) {
-        if (e && e.name === "AbortError") return;      // 사용자가 공유 창을 닫음
-        download(out.blob, name);                        // 그 밖의 이유로 공유가 안 되면 내려받기
-      });
-    }).catch(function (e) {
+    ScheduleImage.toPngBlob(R, summaryText(R)).then(function (out) { return shareBlob(out, ScheduleImage.fileName(R), "배드민턴 대진표"); }).catch(function (e) {
       $("result-error").textContent = "이미지를 만들지 못했습니다. " + (e && e.message ? e.message : "");
     });
+  }
+
+  // 통계·시상 이미지 (8.2.6). make(): 그림 Promise, err: 오류 글 자리, note: 카톡 안 안내 자리
+  function sharePng(make, name, title, err, note) {
+    err.textContent = "";
+    if (IN_KAKAO) { clear(note); note.appendChild(kakaoBox("이미지 공유")); return; }
+    make().then(function (out) { return shareBlob(out, name, title); }).catch(function (e) {
+      err.textContent = "이미지를 만들지 못했습니다. " + (e && e.message ? e.message : "");
+    });
+  }
+
+  function kakaoBox(what) {
+    return el("div", { class: "warn-box" }, [el("p", null, [el("b", { text: "카톡 안에서는 " + what + "가 되지 않습니다." }), " 삼성 인터넷·Chrome으로 열어 주세요. 카톡 안의 기록은 삼성 인터넷·Chrome과 따로 저장됩니다."]), copyBox()]);
+  }
+
+  function copyBox() {
+    var inp = el("input", { class: "kakao-url", readonly: "", "aria-label": "이 화면의 주소" }), msg = el("p", { class: "hint" }), b = el("button", { type: "button", text: "주소 복사" });
+    inp.value = $("kakao-url").value;
+    b.addEventListener("click", function () { copyUrl(inp, msg); });
+    return el("div", null, [el("div", { class: "row" }, [inp, b]), msg]);
   }
 
   // ── 카톡 안 브라우저 (4.3) ──────────────────────────────
@@ -2811,11 +3100,17 @@
       } else runGenerate(true);
     });
     $("result-roster").addEventListener("click", enterRoster);
+    $("result-stats").addEventListener("click", function () {
+      if (dayOfResult(state.result)) { openDay(state.groupId, state.result.settings.date, "result"); return; }
+      $("result-error").textContent = "저장된 기록과 다른 대진이거나 기록으로 저장하지 않은 대진이라 통계를 낼 수 없습니다.";
+    });
+    window.addEventListener("resize", onViewResize);
+    if (window.visualViewport) window.visualViewport.addEventListener("resize", onViewResize);
 
     // 진행 중 재편성 (8.1)
     $("home-today").addEventListener("click", function () {
       var td = loadToday();
-      if (td) { state.today = td; showToday(td); }
+      if (td) { state.today = td; ensureRecord(td); showToday(td); }
     });
     $("result-rest").addEventListener("click", enterRest);
     $("result-undo").addEventListener("click", undoRest);

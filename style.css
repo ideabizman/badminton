@@ -137,13 +137,8 @@ table.grid td.noslot { color: #808080; background: #f2f2f2; font-weight: bold; }
 .meta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 1.05rem; margin-bottom: 8px; }
 .meta b { color: var(--primary); }
 
-.check td.pass { background: var(--ok-bg); color: var(--ok); font-weight: bold; }
-.check td.fail { background: var(--ng-bg); color: var(--error); font-weight: bold; }
-.check td.left { text-align: left; }
-.check td.note { background: #fff8e8; color: var(--primary); font-weight: bold; }
-/* 규칙 점검 한 줄 (개정 11, 8절) */
-details.check-all > summary { font-size: 1.02rem; }
-details.check-all > summary b { color: var(--ok); }
+/* 규칙 점검 한 줄 (개정 18, 8.3) */
+.check-ok { margin: 0; font-size: 1.02rem; color: var(--ok); }
 .fail-text { color: var(--error); }
 .rest-none { font-weight: bold; margin: 6px 0; }
 
@@ -250,6 +245,31 @@ button.att.open { outline: 3px solid var(--primary); outline-offset: -1px; }
 .att-guest { border-style: dashed; color: var(--primary); }
 .att-sum { font-weight: bold; margin: 8px 0; }
 .rest-card label.check-line { display: flex; align-items: center; gap: 6px; margin: 6px 0; min-height: 34px; }
+
+/* 점수 입력 (개정 18, 8.2.2). 줄 높이는 ⚠가 나타나도 그대로, 이름은 칸 폭에 맞춰 줄바꿈 */
+.scores { overflow-anchor: none; }
+.score-count { position: sticky; top: 0; z-index: 2; margin: 0; padding: 8px 0; background: var(--card); border-bottom: 1px solid var(--line); font-weight: bold; }
+.score-time { margin: 14px 0 2px; font-size: 1.05rem; color: var(--primary); }
+.score-line { max-width: 480px; padding: 4px 0 8px; border-bottom: 1px solid #eef0f2; }
+.score-head { display: flex; justify-content: space-between; margin: 0 0 2px; color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
+.score-note { color: var(--error); font-weight: bold; }
+.score-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px 10px 44px minmax(0, 1fr); align-items: center; gap: 4px; }
+.score-row input { width: 44px; height: 44px; padding: 0; text-align: center; font-size: 1.15rem; }
+.score-colon { text-align: center; font-weight: bold; }
+.score-team { display: flex; flex-direction: column; line-height: 1.35; overflow-wrap: anywhere; }
+.score-team:first-child { text-align: right; }
+.win { font-weight: bold; }
+table.grid .vs.score { color: var(--text); font-weight: bold; }
+/* 통계·시상 (개정 18, 8.2.3–8.2.4) */
+.stats-table { width: auto; margin-top: 8px; font-size: 0.95rem; }
+.stats-table th, .stats-table td { white-space: nowrap; padding: 6px 5px; }
+.stats-table td.left { text-align: left; }
+.tag { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 4px; background: #eef0f2; color: var(--muted); font-size: 0.78rem; }
+.award { margin: 14px 0 4px; font-size: 1.05rem; }
+.need { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+.need button { min-width: 40px; }
+.period { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.period label { display: flex; flex-direction: column; font-weight: bold; }
 
 @media (max-width: 600px) {
   .top h1 { font-size: 1.1rem; }

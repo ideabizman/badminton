@@ -1,5 +1,6 @@
 /*
- * club.js — 모임 고르기·관리, 회원 명단, Excel 가져오기, 백업·복원 화면 (CLAUDE.md 개정 15의 4.0.1–4.0.3, _work\plan_w2_1.md 3.2–3.5).
+ * club.js — 모임 고르기·관리, 회원 명단, Excel 가져오기, 백업·복원 화면 (CLAUDE.md 개정 15의 4.0.1–4.0.3, _work\plan_w2_1.md 3.2–3.5),
+ * 기록·통계 화면 (개정 18의 8.2.4–8.2.5, _work\plan_w2_2.md 3.4). 통계 계산은 stats.js.
  * 저장과 계산은 store.js가 하고, 여기서는 보여 주고 누른 것을 넘기기만 한다. 화면 도우미는 app.js가 init(host)로 건네준다.
  */
 var Club = (function () {
@@ -8,6 +9,7 @@ var Club = (function () {
   var H = null;        // app.js의 도우미 (init에서 받음)
   var gp = null;       // 모임 관리에서 열린 상자 {kind: "new" | "last" | "rename" | "remove" | "backup" | "restore", id, …}
   var mp = null;       // 회원 명단에서 열린 상자 {kind: "add" | "edit" | "import" | "backup", …}
+  var sp = null;       // 기록·통계의 상태 {id, kind: "year" | "last" | "custom", from, to, tab: "award" | "table" | "days", grade, need: null | 횟수}
   var note = "";       // 회원 명단 맨 위 안내 한 줄
 
   function el(tag, attrs, kids) { return H.el(tag, attrs, kids); }
@@ -39,9 +41,10 @@ var Club = (function () {
 
   // 백업 권유 한 줄 (강요하지 않음, 3.5). where: "home" | "members"
   function backupHint(g, where) {
-    if (!Store.needsBackup(g)) return null;
+    var member = Store.needsBackup(g), record = where === "home" && Store.needsRecordBackup(g);      // 경기 기록은 ①에서만 권한다 (개정 18, Q14)
+    if (!member && !record) return null;
     return el("div", { class: "backup-hint" }, [
-      el("span", { text: "회원 명단이 바뀌었습니다." }),
+      el("span", { text: member && record ? "회원 명단과 경기 기록이 바뀌었습니다." : member ? "회원 명단이 바뀌었습니다." : "경기 기록이 바뀌었습니다." }),
       btn("백업 저장", function () {
         if (where === "home") openMembers();
         mp = { kind: "backup", back: newBackup(g) };
@@ -86,7 +89,18 @@ var Club = (function () {
     if (!g) return Promise.reject(new Error("모임을 찾지 못했습니다."));
     var sheets = Store.backupSheets(g, H.versionText, new Date());
     var wb = new ExcelJS.Workbook();
-    [["모임", sheets.info, [22, 34]], ["회원 명단", sheets.members, [16, 8, 8]]].forEach(function (x) {
+    writeSheets(wb, [["모임", sheets.info, [22, 34]], ["회원 명단", sheets.members, [16, 8, 8]], ["경기 기록 날짜", sheets.days, [12, 10, 9, 8, 8, 9, 8, 10, 11, 11, 10, 8, 12]],
+      ["경기 기록 참가자", sheets.people, [12, 16, 8, 8, 10, 10, 8]], ["경기 기록", sheets.games, [12, 10, 10, 10, 14, 14, 14, 14, 10, 10]]]);
+    return wb.xlsx.writeBuffer().then(function (buf) {
+      H.download(new Blob([buf], { type: XLSX_TYPE }), b.name);
+      H.report(Store.markBackup(b.id));
+    });
+  }
+
+  var XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  // list: [[시트 이름, 글자·숫자 표 (첫 줄 = 머리글), 열 폭]]
+  function writeSheets(wb, list) {
+    list.forEach(function (x) {
       var ws = wb.addWorksheet(x[0]);
       x[1].forEach(function (r, i) {
         r.forEach(function (v, j) {
@@ -97,10 +111,6 @@ var Club = (function () {
         });
       });
       x[2].forEach(function (w, i) { ws.getColumn(i + 1).width = w; });
-    });
-    return wb.xlsx.writeBuffer().then(function (buf) {
-      H.download(new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), b.name);
-      H.report(Store.markBackup(b.id));
     });
   }
 
@@ -173,18 +183,21 @@ var Club = (function () {
     return box;
   }
 
+  // 기록이 있으면 "앞 N 뒤", 없으면 ""
+  function recordText(id, head, tail) { var n = Store.records(id).length; return n ? head + n + tail : ""; }
+
   // 삭제: 백업 권유 + 확인 두 번 (4.0.1)
   function removeBox(g) {
     var st = gp, box = el("div", { class: "warn-box", "data-box": "remove" });
     if (st.back) { box.appendChild(backupBox(st.back, renderGroups, function () { st.back = null; renderGroups(); })); return box; }
     if (st.step === 1) {
-      box.appendChild(el("p", null, [el("b", { text: "'" + g.name + "' 모임(회원 " + g.members.length + "명)을 삭제합니다." }), " 지금 것을 먼저 백업하세요. 백업 파일이 있으면 나중에 되살릴 수 있습니다."]));
+      box.appendChild(el("p", null, [el("b", { text: "'" + g.name + "' 모임(회원 " + g.members.length + "명" + recordText(g.id, ", 경기 기록 ", "일치") + ")을 삭제합니다." }), " 지금 것을 먼저 백업하세요. 백업 파일이 있으면 나중에 되살릴 수 있습니다."]));
       box.appendChild(row([
         btn("먼저 백업", function () { st.back = newBackup(g); renderGroups(); }, { class: "primary", "data-act": "remove-backup" }),
         btn("삭제로 계속", function () { st.step = 2; renderGroups(); }, { "data-act": "remove-next" }), btn("그만두기", closeGp)]));
       return box;
     }
-    box.appendChild(el("p", null, [el("b", { text: "정말 삭제할까요? 이 기기에서는 되돌릴 수 없습니다." }), " 이 모임의 회원 명단·설정과 함께, 이 모임으로 만든 오늘 대진과 표시하던 출석도 지워집니다."]));
+    box.appendChild(el("p", null, [el("b", { text: "정말 삭제할까요? 이 기기에서는 되돌릴 수 없습니다." }), " 이 모임의 회원 명단·설정과 함께, 이 모임으로 만든 오늘 대진과 표시하던 출석도 지워집니다." + recordText(g.id, " 경기 기록 ", "일치도 모두 지워집니다.")]));
     box.appendChild(row([btn("'" + g.name + "' 삭제", function () {
       if (!H.report(Store.removeGroup(g.id))) return;
       H.onGroupRemoved(g.id);
@@ -206,8 +219,8 @@ var Club = (function () {
     box.appendChild(fileInput("restore-file", function (file) {
       st.file = file.name; st.data = null; st.msgs = null; st.mode = null;
       H.readWorkbook(file).then(function (wb) {
-        var a = wb.getWorksheet("모임"), b = wb.getWorksheet("회원 명단");
-        var r = Store.parseBackup(a ? H.sheetTable(a).table : null, b ? H.sheetTable(b).table : null);
+        function table(name) { var ws = wb.getWorksheet(name); return ws ? H.sheetTable(ws).table : null; }
+        var r = Store.parseBackup(table("모임"), table("회원 명단"), { days: table("경기 기록 날짜"), people: table("경기 기록 참가자"), games: table("경기 기록") });
         if (r.ok) st.data = r; else st.msgs = r.msgs;
       }).catch(function (e) { st.msgs = ["Excel 파일을 읽지 못했습니다. " + (e && e.message ? e.message : "")]; })
         .then(function () { if (gp === st) renderGroups(); });
@@ -227,11 +240,12 @@ var Club = (function () {
     var d = st.data, same = Store.groups().filter(function (g) { return g.name === d.name; })[0];
     function done(id) { gp = null; H.onGroupChanged(); H.onRestored(id); openMembers("백업 파일에서 복원했습니다: " + st.file); }
     function make(name) {
-      var r = Store.addGroup(name, { members: d.members, settings: d.settings, fromBackup: true });
+      var r = Store.restoreNew(name, d);
       if (H.report(r)) done(r.id);
     }
     if (!same) {
       box.appendChild(el("p", { "data-info": "file", text: "모임 이름 '" + d.name + "' · 저장 시각 " + (d.savedAt || "모름") + " · 회원 " + d.members.length + "명" }));
+      box.appendChild(el("p", { "data-info": "records", text: fileRecords(d) }));
       box.appendChild(row([btn("복원하기", function () { make(d.name); }, { class: "primary", "data-act": "restore-yes" }), btn("그만두기", closeGp)]));
       return;
     }
@@ -239,15 +253,17 @@ var Club = (function () {
     var changed = same.changedAt ? Store.timeLabel(new Date(same.changedAt)) : "바꾼 적 없음";
     box.appendChild(el("p", null, [el("b", { text: "이 기기에 같은 이름의 모임 '" + d.name + "'이 있습니다." })]));
     var t = el("table", { class: "side-by-side" });
-    [["", "이 기기", "백업 파일"], ["회원 수", same.members.length + "명", d.members.length + "명"], ["마지막 저장", changed, d.savedAt || "모름"]].forEach(function (r, i) {
+    [["", "이 기기", "백업 파일"], ["회원 수", same.members.length + "명", d.members.length + "명"], ["마지막 저장", changed, d.savedAt || "모름"],
+      ["경기 기록", daysText(Store.records(same.id)), d.days ? daysText(d.days) : "없음 (옛 형식)"]].forEach(function (r, i) {
       t.appendChild(el("tr", null, r.map(function (v, j) { return el(i === 0 || j === 0 ? "th" : "td", { text: v }); })));
     });
     box.appendChild(el("div", { class: "table-wrap" }, [t]));
     if (st.mode === "over") {
       box.appendChild(el("p", null, [el("b", { text: "이 기기의 회원 " + same.members.length + "명이 백업 파일의 " + d.members.length + "명으로 바뀝니다. 지금 것을 먼저 백업하세요." })]));
+      overRecords(d, Store.records(same.id)).forEach(function (t) { box.appendChild(p(t, "late-line")); });
       box.appendChild(row([
         btn("먼저 백업", function () { st.back = newBackup(same); renderGroups(); }, { class: "primary", "data-act": "restore-backup" }),
-        btn("덮어쓰기", function () { if (H.report(Store.overwriteGroup(same.id, d))) done(same.id); }, { "data-act": "over-yes" }), btn("그만두기", closeGp)]));
+        btn("덮어쓰기", function () { if (H.report(Store.restoreOver(same.id, d))) done(same.id); }, { "data-act": "over-yes" }), btn("그만두기", closeGp)]));
     } else if (st.mode === "new") {
       var inp = el("input", { type: "text", "aria-label": "새 모임 이름" }), err = errLine("");
       inp.value = st.newName;
@@ -266,6 +282,16 @@ var Club = (function () {
         btn("새 모임으로", function () { st.mode = "new"; st.newName = Store.freeName(d.name); renderGroups(); }, { "data-act": "as-new" }),
         btn("그만두기", closeGp, { "data-act": "restore-no" })]));
     }
+  }
+
+  function daysText(days) { return days.length ? days.length + "일 (마지막 " + days[days.length - 1].date + ")" : "0일"; }
+  function fileRecords(d) { return d.days ? "경기 기록 " + daysText(d.days) : "경기 기록이 없는 옛 형식의 백업입니다"; }
+  // [덮어쓰기] 전에: 기록이 어떻게 되는지, 사라지는 날 (Q13)
+  function overRecords(d, mine) {
+    if (!d.days) return mine.length ? ["옛 형식의 백업이라 경기 기록이 없습니다. 이 기기의 기록 " + mine.length + "일은 그대로 둡니다."] : [];
+    if (!mine.length) return d.days.length ? ["경기 기록 " + d.days.length + "일이 들어옵니다."] : [];
+    var gone = mine.filter(function (x) { return !d.days.some(function (y) { return y.date === x.date; }); }).map(function (x) { return x.date; });
+    return ["이 기기의 경기 기록 " + mine.length + "일이 백업 파일의 " + d.days.length + "일로 모두 바뀝니다." + (gone.length ? " 파일에 없어 사라지는 날 " + gone.length + "일: " + gone.join(", ") : "")];
   }
 
   // ── 회원 명단 ───────────────────────────────────────────
@@ -476,8 +502,186 @@ var Club = (function () {
     box.appendChild(row([a, b, cancel]));
   }
 
+  // ── 기록·통계 (8.2.4, 개정 18) ────────────────────────────
+  var PERIODS = [{ value: "year", text: "올해" }, { value: "last", text: "지난해" }, { value: "custom", text: "직접 고르기" }];
+  var AWARDS = [["rate", "승률상", function (x) { return Stats.pct(x); }], ["wins", "다승상", function (x) { return x.win + "승"; }], ["attend", "개근상", function (x) { return x.att + "회"; }]];
+
+  function setPeriod(kind) {
+    var y = Number(H.today().slice(0, 4)) - (kind === "last" ? 1 : 0);
+    sp.kind = kind;
+    sp.need = null;                                        // 기간을 바꾸면 자격 기준은 기본값으로
+    if (kind !== "custom") { sp.from = y + "-01-01"; sp.to = y + "-12-31"; }
+  }
+
+  // keep: 보던 기간·탭 그대로 (지난 기록에서 돌아올 때)
+  function openStats(keep) {
+    var g = Store.current();
+    if (!g) return;
+    if (!keep || !sp || sp.id !== g.id) { sp = { id: g.id, tab: "award", grade: Stats.ALL }; setPeriod("year"); }
+    Store.rereadRecords(g.id);
+    renderStats();
+    H.show("stats");
+  }
+
+  // 화면·이미지·Excel이 함께 쓰는 값
+  function statsNow() {
+    var g = Store.byId(sp.id), days = Stats.inPeriod(Store.records(g.id), sp.from, sp.to), base = Stats.needOf(days.length);
+    return { g: g, days: days, total: Stats.totals(days), base: base, need: sp.need === null ? base : sp.need, period: sp.from + " – " + sp.to };
+  }
+
+  function renderStats() {
+    var box = H.$("stats-body"), g = Store.byId(sp.id), st = Store.recordStatus(sp.id);
+    H.clear(box);
+    box.appendChild(el("h2", { class: "view-title", text: "기록·통계 — " + g.name }));
+    if (st === "newer") box.appendChild(el("div", { class: "notice" }, [p("이 모임의 경기 기록은 더 새 버전의 앱이 만들었습니다. 화면을 새로 고쳐 주세요. 자료는 그대로 두었습니다.")]));
+    else if (st === "stuck") box.appendChild(el("div", { class: "notice" }, [p("저장된 경기 기록을 읽지 못했습니다. 자료는 그대로 두었습니다.")]));
+    else if (Store.recordBroken(sp.id)) box.appendChild(el("div", { class: "notice" }, [p("읽지 못한 옛 경기 기록이 있어 따로 옮겨 두었습니다. 백업 파일이 있으면 [모임 관리] → [백업 파일에서 복원]으로 되살려 주세요.")]));
+    box.appendChild(H.choiceButtons(PERIODS, sp.kind, function (v) { setPeriod(v); H.keepScroll(renderStats); }, "기간"));
+    var cont = el("div");
+    if (sp.kind === "custom") {
+      box.appendChild(el("div", { class: "period" }, [["from", "시작일"], ["to", "종료일"]].map(function (x) {
+        var inp = el("input", { type: "date", "data-period": x[0] });
+        inp.value = sp[x[0]];
+        inp.addEventListener("change", function () { sp[x[0]] = inp.value; sp.need = null; renderPeriod(cont); });   // 날짜 칸은 다시 그리지 않는다
+        return el("label", null, [x[1], inp]);
+      })));
+    }
+    box.appendChild(cont);
+    renderPeriod(cont);
+    box.appendChild(el("div", { class: "actions" }, [btn("처음으로", H.goHome, { "data-act": "home" })]));
+  }
+
+  function renderPeriod(box) {
+    H.clear(box);
+    if (!sp.from || !sp.to) { box.appendChild(errLine("시작일과 종료일을 골라 주세요.")); return; }
+    if (sp.from > sp.to) { box.appendChild(errLine("시작일이 종료일보다 늦습니다.")); return; }
+    var v = statsNow();
+    box.appendChild(p(v.period, "hint"));
+    if (!v.days.length) { box.appendChild(p("이 기간의 기록이 없습니다.")); return; }
+    box.appendChild(el("p", { class: "summary-line", "data-info": "period", text: "모임 " + v.total.days + "회 · " + v.total.games + "경기 · 점수 입력 " + v.total.scored + "경기" }));
+    function again() { H.keepScroll(function () { renderPeriod(box); }); }
+    box.appendChild(H.tabBar([["award", "시상"], ["table", "전체 표"], ["days", "지난 기록"]], sp.tab, "stab", function (t) { sp.tab = t; again(); }));
+    if (sp.tab === "days") { box.appendChild(dayList(v)); return; }
+    var tabs = Stats.tabs(v.g.members.map(function (m) { return m.grade; }));
+    if (tabs.indexOf(sp.grade) < 0) sp.grade = Stats.ALL;
+    box.appendChild(H.choiceButtons(tabs.map(function (t) { return { value: t, text: t }; }), sp.grade, function (t) { sp.grade = t; again(); }, "급수"));
+    if (sp.tab === "award") awardView(v, box, again); else tableView(v, box);
+
+    var err = errLine(""), notes = el("div");
+    box.appendChild(row([btn("통계 Excel 저장", function () { saveStats(v, err, notes); }, { "data-act": "stats-excel" })]
+      .concat(sp.tab === "award" ? [btn("이미지 공유", function () { shareAwards(v, err, notes); }, { class: "primary", "data-act": "award-image" })] : [])));
+    box.appendChild(notes);
+    box.appendChild(err);
+  }
+
+  // 같은 순위끼리 묶는다 (공동 수상은 함께)
+  function groupRanks(list) {
+    var out = [];
+    list.forEach(function (x) { var g = out[out.length - 1]; if (g && g.rank === x.rank) g.people.push(x); else out.push({ rank: x.rank, people: [x] }); });
+    return out;
+  }
+
+  function awardView(v, box, again) {
+    var a = Stats.awards(v.days, v.g.members, sp.grade, v.need);
+    function step(d) { return function () { var n = v.need + d; sp.need = n === v.base ? null : n; again(); }; }
+    var less = btn("−", step(-1), { "data-act": "need-less", "aria-label": "자격 횟수 줄이기" }), more = btn("＋", step(1), { "data-act": "need-more", "aria-label": "자격 횟수 늘리기" });
+    less.disabled = v.need <= 1;
+    more.disabled = v.need >= v.days.length;
+    AWARDS.forEach(function (w) {
+      box.appendChild(el("h3", { class: "award", text: w[1] }));
+      if (w[0] === "rate") {
+        box.appendChild(el("div", { class: "need" }, [el("span", { text: "자격" }), less, el("b", { "data-info": "need", text: v.need + "회 이상 참가" }), more]
+          .concat(v.need === v.base ? [] : [el("span", { class: "tag", "data-info": "need-changed", text: "기준 바꿈 (기본 " + v.base + "회)" })])));
+      }
+      if (!a[w[0]].length) { box.appendChild(p("수상자 없음", "hint")); return; }
+      var t = el("table", { class: "stats-table", "data-award": w[0] });
+      a[w[0]].forEach(function (x) {
+        t.appendChild(el("tr", null, [el("td", { text: x.rank + "위" }), el("td", { class: "left" }, [el("b", { text: x.name })]), el("td", { text: x.grade }), el("td", { text: w[2](x) })]));
+      });
+      box.appendChild(el("div", { class: "table-wrap" }, [t]));
+    });
+  }
+
+  function tableView(v, box) {
+    var list = Stats.rows(v.days, v.g.members, sp.grade, v.need), t = el("table", { class: "stats-table", "data-table": "all" });
+    if (!list.length) { box.appendChild(p("이 급수의 회원이 없습니다.", "hint")); return; }
+    t.appendChild(el("tr", null, ["순위", "이름", "급수", "참가", "경기", "승", "패", "승률", "득점", "실점", "득실차"].map(function (h) { return el("th", { text: h }); })));
+    list.forEach(function (x) {
+      var tag = x.past ? "(지난 회원)" : x.short ? "자격 미달" : "";
+      t.appendChild(el("tr", null, [el("td", { text: x.rank === null ? "–" : String(x.rank) }), el("td", { class: "left" }, [x.name].concat(tag ? [el("span", { class: "tag", text: tag })] : []))]
+        .concat([x.grade || "–", x.att, x.games, x.win, x.loss, Stats.pct(x), x.pf, x.pa, Stats.signed(x.diff)].map(function (c) { return el("td", { text: String(c) }); }))));
+    });
+    box.appendChild(el("div", { class: "table-wrap" }, [t]));
+  }
+
+  function dayList(v) {
+    var ul = el("ul", { class: "club-list" });
+    v.days.slice().reverse().forEach(function (d) {
+      ul.appendChild(el("li", { "data-date": d.date }, [el("div", { class: "club-row" }, [
+        el("span", null, [el("b", { text: H.dateLabel(d.date) }), " · " + d.games.length + "경기 · 점수 " + Stats.scoredCount(d)]),
+        btn("열기", function () { H.openPast(v.g.id, d.date); }, { "data-act": "past-open" })])]));
+    });
+    return ul;
+  }
+
+  function dates(v) { return (sp.from + "-" + sp.to).replace(/(\d{4})-(\d\d)-(\d\d)/g, "$1$2$3"); }
+
+  function shareAwards(v, err, notes) {
+    var a = Stats.awards(v.days, v.g.members, sp.grade, v.need);
+    H.sharePng(function () {
+      return ScheduleImage.awardsBlob({ title: "시상 — " + sp.grade, sub: v.g.name + " · " + v.period, base: "모임 " + v.days.length + "회 · 승률상 자격 " + v.need + "회 이상 참가",
+        awards: AWARDS.map(function (w) {
+          return { title: w[1], groups: groupRanks(a[w[0]]).map(function (g) { return { rank: g.rank, names: g.people.map(function (x) { return x.name + " " + x.grade; }), value: w[2](g.people[0]) }; }) };
+        }) });
+    }, "시상_" + Store.safeName(v.g.name) + "_" + dates(v) + "_" + sp.grade + ".png", "배드민턴 시상", err, notes);
+  }
+
+  // 통계 Excel (9절 개정 18): 통계 정보 / 시상 / 사람별 통계 / 날짜별 참가
+  function statsSheets(v, now) {
+    var info = [["항목", "값"], ["모임", v.g.name], ["기간", v.period], ["모임 횟수", v.total.days], ["경기 수", v.total.games], ["점수 입력 수", v.total.scored],
+      ["자격 횟수", v.need + "회 (" + (v.need === v.base ? "기본" : "바꿈, 기본 " + v.base + "회") + ")"], ["앱 버전", H.versionText], ["저장 시각", Store.timeLabel(now)]];
+    var award = [["구분", "상", "순위", "이름", "급수", "값", "참가 횟수"]], tabs = Stats.tabs(v.g.members.map(function (m) { return m.grade; })), inGrade = {};
+    tabs.forEach(function (t) {
+      var a = Stats.awards(v.days, v.g.members, t, v.need);
+      AWARDS.forEach(function (w) { a[w[0]].forEach(function (x) { award.push([t, w[1], x.rank, x.name, x.grade, w[2](x), x.att]); }); });
+      if (t !== Stats.ALL) Stats.rows(v.days, v.g.members, t, v.need).forEach(function (x) { inGrade[x.name] = x.rank; });
+    });
+    var all = Stats.rows(v.days, v.g.members, Stats.ALL, v.need);
+    var people = [["이름", "급수", "참가", "경기", "승", "패", "승률", "득점", "실점", "득실차", "전체 순위", "급수 안 순위", "비고"]].concat(all.map(function (x) {
+      return [x.name, x.grade || "–", x.att, x.games, x.win, x.loss, Stats.pct(x), x.pf, x.pa, x.diff, x.rank === null ? "–" : x.rank, inGrade[x.name] == null ? "–" : inGrade[x.name],
+        x.past ? "지난 회원" : x.short ? "자격 미달" : ""];
+    }));
+    function came(d, name, guest) { return d.people.some(function (q) { return q[0] === name && !!q[5] === guest; }); }
+    var att = [["이름"].concat(v.days.map(function (d) { return d.date; }), ["참가 횟수"])].concat(all.map(function (x) { return x; }).sort(function (a, b) { return a.name < b.name ? -1 : 1; }).map(function (x) {
+      return [x.name].concat(v.days.map(function (d) { return came(d, x.name, false) ? "○" : ""; }), [x.att]);
+    }));
+    [["참가 인원", 0], ["게스트 인원", 1]].forEach(function (k) {
+      var n = v.days.map(function (d) { return d.people.filter(function (q) { return k[1] ? q[5] : !q[5]; }).length; });
+      att.push([k[0]].concat(n, [n.reduce(function (a, b) { return a + b; }, 0)]));
+    });
+    return [["통계 정보", info, [16, 40]], ["시상", award, [8, 10, 8, 16, 8, 10, 10]], ["사람별 통계", people, [16, 8, 8, 8, 8, 8, 9, 8, 8, 9, 10, 12, 12]],
+      ["날짜별 참가", att, [16].concat(v.days.map(function () { return 12; }), [10])]];
+  }
+
+  function saveStats(v, err, notes) {
+    err.textContent = "";
+    H.clear(notes);
+    if (H.inKakao) {
+      notes.appendChild(el("div", { class: "warn-box" }, [el("p", null, [el("b", { text: "카톡 안에서는 Excel을 저장할 수 없습니다." }), " 삼성 인터넷·Chrome으로 열어 주세요."]), H.copyBox()]));
+      return;
+    }
+    if (typeof ExcelJS === "undefined") { err.textContent = "Excel 기능을 불러오지 못했습니다. lib 폴더가 index.html 옆에 있는지 확인해 주세요."; return; }
+    var name = "대진앱통계_" + Store.safeName(v.g.name) + "_" + dates(v) + ".xlsx", wb = new ExcelJS.Workbook();
+    writeSheets(wb, statsSheets(v, new Date()));
+    wb.xlsx.writeBuffer().then(function (buf) {
+      H.download(new Blob([buf], { type: XLSX_TYPE }), name);
+      notes.appendChild(p("내려받기로 보냈습니다: " + name, "hint"));
+    }).catch(function (e) { err.textContent = "Excel 파일을 만들지 못했습니다. " + (e && e.message ? e.message : ""); });
+  }
+
   function init(host) {
     H = host;
+    H.$("home-stats").addEventListener("click", function () { openStats(false); });
     H.$("group-pick").addEventListener("click", function () { renderPicker(H.$("group-list").hidden); });
     H.$("group-manage").addEventListener("click", function () { openGroups(null); });
     H.$("home-new-group").addEventListener("click", function () { openGroups("new"); });
@@ -490,8 +694,9 @@ var Club = (function () {
   function refresh(view) {
     gp = null; mp = null; note = "";
     if (view === "groups") renderGroups();
+    if (view === "stats") { if (sp && Store.byId(sp.id)) renderStats(); else H.goHome(); }
     if (view === "members") { if (Store.current()) renderMembers(); else openGroups(null); }
   }
 
-  return { init: init, renderPicker: renderPicker, backupHint: backupHint, openGroups: openGroups, openMembers: openMembers, refresh: refresh };
+  return { init: init, renderPicker: renderPicker, backupHint: backupHint, openGroups: openGroups, openMembers: openMembers, openStats: openStats, refresh: refresh };
 })();
