@@ -20,7 +20,7 @@ var Club = (function () {
   function row(kids) { return el("div", { class: "row" }, kids); }
   function errLine(msg) { return el("p", { class: "error", text: msg || "" }); }
 
-  // ── 첫 화면의 지금 모임 ───────────────────────────────────
+  // ── ① 모임(첫 화면)의 지금 모임 ───────────────────────────────────
   function renderPicker(open) {
     var cur = Store.current(), b = H.$("group-pick"), list = H.$("group-list");
     b.textContent = cur ? cur.name + " ▾" : "";
@@ -381,7 +381,7 @@ var Club = (function () {
     box.appendChild(fileInput("import-file", function (file) {
       st.file = file.name; st.err = ""; st.stage = "pick"; st.c = null; st.picks = {};
       H.readWorkbook(file).then(function (wb) {
-        if (wb.getWorksheet("모임") && wb.getWorksheet("회원 명단")) { st.err = "앱 백업 파일입니다 — [백업 파일에서 복원]을 쓰세요 (첫 화면 → 모임 관리)"; return; }
+        if (wb.getWorksheet("모임") && wb.getWorksheet("회원 명단")) { st.err = "앱 백업 파일입니다 — [백업 파일에서 복원]을 쓰세요 (① 모임 → 모임 관리)"; return; }
         if (!wb.worksheets[0]) throw new Error("시트가 없습니다.");
         st.table = H.sheetTable(wb.worksheets[0]).table;
         if (!st.table.length) throw new Error("빈 시트입니다.");

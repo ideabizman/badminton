@@ -1,9 +1,9 @@
 /*
  * app.js — 화면 동작. 대진 생성 규칙은 scheduler.js, 자기 점검은 checker.js, 실패 안내는 advice.js에 있다.
  * 명단은 이 브라우저 안에서만 다루고, 외부로 보내지 않는다.
- * 개정 8 (W5b): ① 설정 → ② 명단 → ③ 결과. 1인당 경기 수는 입력하지 않고 참여 시간에 비례해 계산한다.
- * 개정 15 (W2-1): ② 명단은 모임 회원의 오늘 명단(이름 버튼·사람 카드·게스트). 모임·회원 저장은 store.js, 그 화면은 club.js.
- * 개정 10 (W7): ③ 결과의 [진행 중 변경] → 진행 중 재편성 화면(8.1). 오늘 대진은 이 기기에만 저장한다(plan_w7.md 2.2).
+ * 개정 16 (W2-1b): ① 모임(첫 화면) → ② 설정 → ③ 명단 → ④ 결과. 1인당 경기 수는 입력하지 않고 참여 시간에 비례해 계산한다.
+ * 개정 15 (W2-1): ③ 명단은 모임 회원의 오늘 명단(이름 버튼·사람 카드·게스트). 모임·회원 저장은 store.js, 그 화면은 club.js.
+ * 개정 10 (W7): ④ 결과의 [진행 중 변경] → 진행 중 재편성 화면(8.1). 오늘 대진은 이 기기에만 저장한다(plan_w7.md 2.2).
  */
 (function () {
   "use strict";
@@ -24,7 +24,7 @@
   var STEP_BUDGET_MS = 40;     // 한 번에 계산하는 시간. 그 사이에 화면을 다시 그린다
   // 화면 수정일 (12절: 다시 올린 뒤 새 화면이 보이는지 확인용). 생성 결과와 관계없으므로 SCHEDULER_VERSION과 따로 둔다.
   // 바꿀 때 index.html의 ?v= 날짜도 함께 바꾼다
-  var UI_BUILD = "2026-12-29 W2-1";
+  var UI_BUILD = "2026-12-30 W2-1b";
   var STALE_MSG = "명단·설정이 바뀌었습니다. [다시 만들기]를 눌러야 반영됩니다";
   // 카톡 안 브라우저 (4.3). 브라우저 정보는 이 기기 안에서 읽기만 한다
   var IN_KAKAO = /KAKAOTALK/i.test(navigator.userAgent || "");
@@ -37,6 +37,8 @@
     replaySeed: "",         // "대진 번호로 다시 보기"로 들어온 번호
     fileSettings: null,     // 불러온 Excel의 '대진표 생성 기준' 값 (이 앱이 저장한 파일일 때)
     fileNotice: [],
+    fresh: true,            // 화면을 연 뒤 아직 시작하거나 모임을 바꾸지 않음 (표시하던 출석을 ②·③에서 이어서 열지)
+    draftLive: false,       // 임시 저장된 출석이 지금 이 화면의 오늘 명단에서 온 것인지 ([이어서]가 다시 읽지 않게)
     result: null,
     running: null,
     today: null,            // 오늘 대진 {format, savedAt, appVersion, date, settings, current, rounds} (저장소와 같은 내용, 저장이 안 되는 브라우저에서도 이 화면 동안은 씀)
@@ -108,15 +110,19 @@
   // 단계마다 누를 수 없으면 그 이유, 누를 수 있으면 ""
   function stepLock(step) {
     if (state.running) return "대진을 찾는 중입니다. 끝나거나 [멈추기]를 누른 뒤 옮길 수 있습니다";
+    if (step === "home") return "";                    // ①은 언제든 (개정 16)
     if (!state.entries && !Store.current() && step !== "result") return "먼저 모임을 만드세요";
-    if (step === "roster" && readSettings().errors.length) return "① 설정을 먼저 마쳐 주세요 (" + readSettings().errors[0] + ")";
-    if (step === "result" && !state.result) return "아직 만든 대진표가 없습니다. ② 명단에서 [대진 만들기]를 눌러 주세요";
+    if (step === "roster" && waitingDraft()) return "";
+    if (step === "roster" && readSettings().errors.length) return "② 설정을 먼저 마쳐 주세요 (" + readSettings().errors[0] + ")";
+    if (step === "result" && !state.result) return "아직 만든 대진표가 없습니다. ③ 명단에서 [대진 만들기]를 눌러 주세요";
     return "";
   }
 
   function refreshSteps() {
     $("step-msg").textContent = "";
-    var idx = VIEWS.indexOf(currentView === "rest" ? "result" : currentView);   // 진행 중 변경은 ③ 결과 위에 겹친 화면
+    // 모임 관리·회원 명단은 ① 안의 화면, 진행 중 변경은 ④ 결과 위에 겹친 화면
+    var idx = VIEWS.indexOf(currentView === "rest" ? "result" : currentView === "groups" || currentView === "members" ? "home" : currentView);
+    $("roster-home").disabled = !!state.running;       // 찾는 중에는 ①로 갈 수 없다 (안내 글은 화면 맨 위라 아래 버튼에서는 안 보임)
     document.querySelectorAll(".steps [data-step]").forEach(function (b) {
       var step = b.getAttribute("data-step");
       var i = VIEWS.indexOf(step);
@@ -132,9 +138,13 @@
   function goStep(step) {
     var why = stepLock(step);
     if (why) { $("step-msg").textContent = why; return; }
-    if (step === currentView) return;
+    if (step === currentView) { $("step-msg").textContent = ""; return; }   // 앞서 막힌 단계의 안내 글은 지운다
     if (currentView === "rest" && state.running) return;
-    if (!state.entries && step !== "result" && !startNew("")) return;   // 첫 화면에서 단계를 바로 누름 = 새 대진표
+    if (step === "home") { goHome(); return; }         // 아무것도 지우지 않는다. 다시 ②·③·④를 누르면 이어진다
+    if (!state.entries && step !== "result") {         // ①에서 단계를 바로 누름 = 표시하던 출석이 있으면 이어서, 없으면 새 대진표
+      if (waitingDraft()) { continueDraft(step === "settings"); return; }
+      if (!startNew("")) return;
+    }
     if (step === "settings") enterSettings();
     else if (step === "roster") enterRoster();
     else if (step === "result") show("result");
@@ -163,7 +173,7 @@
     return window.confirm(STALE_MSG + "\n\n이전 결과로 " + what + "할까요?");
   }
 
-  // ── ① 설정 (5절) ───────────────────────────────────────
+  // ── ② 설정 (5절) ───────────────────────────────────────
   function fillSettingsInputs(s) {
     $("set-date").value = s.date;
     $("set-start").value = s.start;
@@ -255,7 +265,7 @@
     refreshSteps();
   }
 
-  // ── ② 명단: 정리와 확인 (4절) ────────────────────────────
+  // ── ③ 명단: 정리와 확인 (4절) ────────────────────────────
   function normalize(p) {
     var name = String(p.name == null ? "" : p.name).trim();
     var gender = String(p.gender == null ? "" : p.gender).trim();
@@ -302,7 +312,7 @@
     });
   }
 
-  // ── ② 오늘 명단 (4.0.4): 사람 목록 ─────────────────────────
+  // ── ③ 오늘 명단 (4.0.4): 사람 목록 ─────────────────────────
   /*
    * absent 불참 / guest 게스트(그날만) / join "회원 명단에도 추가" / day 성별·급수가 회원 명단과 다른 그날 값 / xa·xl Excel에서 온 시각.
    * 불참으로 해도 고른 시각은 남겨 둔다 — 다시 누르면 되살아난다 (Q8)
@@ -376,8 +386,17 @@
   // 표시하던 출석을 임시로 저장 (Q9). 만든 대진과 같은 상태로 돌아왔으면 둘 필요가 없다
   function touchDraft() {
     if (!state.groupId) return;
-    if (state.result && !isStale()) { Store.clearDraft(); return; }
-    Store.saveDraft({ date: todayStr(), groupId: state.groupId, entries: state.entries, settings: state.settings, seed: $("set-seed").value.trim() });
+    if (state.result && !isStale()) { dropDraft(); return; }
+    state.draftLive = Store.saveDraft({ date: todayStr(), groupId: state.groupId, entries: state.entries, settings: state.settings, seed: $("set-seed").value.trim() });
+  }
+
+  function dropDraft() { Store.clearDraft(); state.draftLive = false; }
+
+  // 화면을 막 열었을 때 지금 모임의 표시하던 출석. 모임을 바꾼 뒤에는 새로 시작한다 (개정 16)
+  function waitingDraft() {
+    if (state.entries || !state.fresh || !Store.current()) return null;
+    var d = Store.loadDraft(todayStr());
+    return d && d.groupId === Store.current().id ? d : null;
   }
 
   // "회원 명단에도 추가"를 켠 게스트를 회원으로 저장. ⚠가 있으면 하지 않는다
@@ -391,7 +410,7 @@
     });
   }
 
-  // ── ② 화면: 이름 버튼과 사람 카드 ─────────────────────────
+  // ── ③ 화면: 이름 버튼과 사람 카드 ─────────────────────────
   // nodes: [{e, b, name, when}] 이름 버튼 (가나다순), open: 카드가 열린 사람, card: 카드 상자, time: 시각 입력을 켰는지
   var att = { nodes: [], open: null, card: null, time: false };
 
@@ -429,7 +448,7 @@
       box.appendChild(b);
       return { e: e, b: b, name: name, when: when };
     });
-    if (!att.nodes.length) box.appendChild(el("p", { class: "hint att-empty", text: "회원이 없습니다. 첫 화면의 [회원 명단 관리]에서 넣거나 [＋ 게스트]로 넣어 주세요." }));
+    if (!att.nodes.length) box.appendChild(el("p", { class: "hint att-empty", text: "회원이 없습니다. ① 모임의 [회원 명단 관리]에서 넣거나 [＋ 게스트]로 넣어 주세요." }));
     paintTimeMode();
     refreshAtt();
     if (att.open) { drawCard(); placeCard(); }
@@ -472,15 +491,34 @@
     placeCard();
   }
 
-  // 카드는 누른 이름이 있는 줄의 바로 아래에 (위쪽 내용의 높이가 바뀌지 않게)
+  /*
+   * 카드는 누른 이름이 있는 줄의 바로 아래에 (위쪽 내용의 높이가 바뀌지 않게).
+   * 휴대폰은 글자 칸을 누르면 키보드가 올라오며 resize가 일어난다. 그때 카드를 떼었다 붙이면 초점이 풀려 키보드가 바로 닫힌다(W2-1 B5) —
+   * 그래서 자리는 떼지 않고 열 수로 계산하고, 이미 그 자리이거나 카드 안에서 글자를 치는 중이면 건드리지 않는다
+   */
   function placeCard() {
     if (!att.open || !att.card) return;
-    var b = buttonOf(att.open), last = b;
-    if (!b) return;
-    if (att.card.parentNode) att.card.parentNode.removeChild(att.card);
-    var top = b.offsetTop;
-    att.nodes.forEach(function (n) { if (Math.abs(n.b.offsetTop - top) < 2) last = n.b; });
-    last.parentNode.insertBefore(att.card, last.nextSibling);
+    var i = att.nodes.map(function (n) { return n.e; }).indexOf(att.open);
+    if (i < 0) return;
+    var placed = !!att.card.parentNode;
+    if (placed && typingInCard()) return;
+    var box = $("att-names"), cols = window.getComputedStyle(box).gridTemplateColumns.split(" ").length;
+    var last = att.nodes[Math.min(att.nodes.length, (Math.floor(i / cols) + 1) * cols) - 1].b;
+    if (placed && last.nextSibling === att.card) return;
+    box.insertBefore(att.card, last.nextSibling);
+  }
+
+  // 키보드가 올라와 치고 있는 이름 칸이 가려졌으면 보이는 만큼만 움직인다 (브라우저가 이미 옮겼으면 그대로)
+  function showTyping() {
+    if (!att.card || !typingInCard()) return;
+    var r = document.activeElement.getBoundingClientRect();
+    var over = r.top < 8 ? r.top - 8 : Math.max(0, r.bottom + 8 - window.innerHeight);   // 끝에 딱 붙지 않게 8px
+    if (over) window.scrollBy(0, over);
+  }
+
+  function typingInCard() {
+    var a = document.activeElement;
+    return !!a && a.tagName === "INPUT" && a.type === "text" && att.card.contains(a);
   }
 
   // 카드 닫기: 아무것도 안 넣은 게스트는 지우고, "회원 명단에도 추가"를 켠 게스트는 회원으로 저장한다
@@ -691,7 +729,7 @@
     return out;
   }
 
-  // 5.1 ② 명단 화면의 예상 정보 (생성 전, 6.4–6.5 계산값)
+  // 5.1 ③ 명단 화면의 예상 정보 (생성 전, 6.4–6.5 계산값)
   function renderPreview(players) {
     var box = $("roster-preview");
     clear(box);
@@ -793,7 +831,7 @@
     return c;
   }
 
-  // ── 0. 첫 화면 (8절 개정 15) ─────────────────────────────
+  // ── ① 모임 = 첫 화면 (8절 개정 15·16) ─────────────────────────────
   function renderHome() {
     var g = Store.current(), st = Store.status();
     $("home-group").hidden = !g;
@@ -840,11 +878,37 @@
     }
   }
 
-  function goHome() { renderHome(); show("home"); }
+  // 열린 카드를 먼저 닫는다 — "회원 명단에도 추가"를 켠 게스트가 ①의 회원 수에 들어가게
+  function goHome() { closeAttCard(); renderHome(); show("home"); }
+
+  // 표시한 것이 있는지 (모두 정시 그대로면 잃을 것이 없다)
+  function hasMarks(entries) { return entries.some(function (e) { return e.absent || e.guest || e.arrival || e.leave; }); }
+
+  /*
+   * 새로 시작하기 전에: 표시한 출석이나 이 화면의 대진이 있으면 무엇이 어떻게 되는지 알리고 묻는다 (개정 16, plan_w2_1b 4절).
+   * 임시 저장은 하나뿐이라 다른 모임에서 표시하던 출석도 센다. [확인]이면 임시 저장도 지운다(문구와 실제가 같게)
+   */
+  function okToRestart() {
+    var lines = [], d = Store.loadDraft(todayStr()), R = state.result;
+    if (d && hasMarks(d.entries)) {
+      var off = d.entries.filter(function (e) { return e.absent; }).length;
+      lines.push("표시하던 출석이 있습니다 — " + Store.byId(d.groupId).name + " (참가 " + (d.entries.length - off) + " · 불참 " + off + "). 새로 시작하면 지워집니다.");
+    }
+    if (R) {
+      var td = loadToday(), back = !!td && td.date === todayStr() && td.current.seed === R.seed;
+      lines.push("만든 대진이 있습니다 — " + (state.groupName ? state.groupName + ", " : "") + "대진 번호 " + R.seed + ". 새로 시작하면 화면에서 사라집니다. " +
+        (back ? "새 대진을 만들기 전까지는 [오늘 대진 이어서]로 다시 열 수 있습니다."
+          : R.settings.date !== todayStr() ? "날짜가 오늘이 아니어서 [오늘 대진 이어서]로는 열 수 없습니다." : "이 기기에 저장되지 않아 [오늘 대진 이어서]로는 열 수 없습니다."));
+    }
+    if (lines.length && !window.confirm(lines.join("\n") + "\n\n새로 시작할까요?")) return false;
+    dropDraft();
+    return true;
+  }
 
   // 화면의 오늘 명단·결과를 비운다 (모임이 섞이지 않게). 저장된 오늘 대진은 그대로
   function resetSession() {
     if (state.running) state.running.cancelled = true;
+    state.fresh = false; state.draftLive = false;
     att.open = null; att.card = null; att.nodes = [];
     state.groupId = null; state.groupName = ""; state.entries = null;
     state.settings = null; state.result = null;
@@ -872,15 +936,20 @@
     fillSettingsInputs(s);
   }
 
-  // [이어서]: 표시하던 출석으로 ②를 연다. 그사이 바뀐 회원 명단은 enterRoster가 맞춘다
-  function continueDraft() {
+  /*
+   * [이어서]: 표시하던 출석으로 ③을 연다(toSettings면 ②). 그사이 바뀐 회원 명단은 enterRoster가 맞춘다.
+   * 그 출석이 지금 화면에 살아 있으면 다시 읽지 않는다 — 다시 읽으면 그 뒤에 바꾼 설정과 만든 대진이 사라진다
+   */
+  function continueDraft(toSettings) {
+    if (state.entries && state.draftLive) { if (toSettings) enterSettings(); else enterRoster(); return; }
     var d = Store.loadDraft(todayStr());
     if (!d) { renderHome(); return; }
     if (!report(Store.select(d.groupId)) || !startNew("")) return;
     state.entries = d.entries.map(function (e) { return newEntry(e, { xa: !!e.xa, xl: !!e.xl, absent: !!e.absent, guest: !!e.guest, join: !!e.join, day: !!e.day }); });
     if (d.settings) useSettings(d.settings);
     $("set-seed").value = /^\d{6}$/.test(d.seed || "") ? d.seed : "";
-    enterRoster();
+    state.draftLive = true;
+    if (toSettings) enterSettings(); else enterRoster();
   }
 
   // 저장 결과를 알린다. 저장됐으면 true (저장하지 못한 것을 저장된 것처럼 보이지 않게)
@@ -1023,7 +1092,7 @@
         var l = cols.leave != null ? timeText(t.raw[i + 1][cols.leave]) : "";
         return { name: r[cols.name] || "", gender: r[cols.gender] || "", grade: r[cols.grade] || "", arrival: a, leave: l, xa: !!a, xl: !!l };
       }).filter(function (p) { return !isBlank(normalize(p)); });
-      if (!startNew("")) return;
+      if (!okToRestart() || !startNew("")) return;
       state.fileSettings = fs;
       applyFileSettings();
       var s = state.settings;
@@ -1063,7 +1132,7 @@
   }
 
   /*
-   * 7절: 불러온 파일의 설정을 ① 설정에 채운다. 같은 앱 버전이면 대진 번호도 채운다.
+   * 7절: 불러온 파일의 설정을 ② 설정에 채운다. 같은 앱 버전이면 대진 번호도 채운다.
    * 1.x 파일은 종료 시각이 없으므로 시작 + 시간대 수 × 경기 시간으로 채우고, 대진 번호는 채우지 않는다 (명단·설정만)
    */
   function applyFileSettings() {
@@ -1090,7 +1159,7 @@
     // 같은 대진이 나오지 않는 파일(재편성·경기 수를 줄인 2.x·1.x): 앞의 번호가 남아 다른 대진이 만들어지지 않게 비운다 (Q6, W7 결함 1, plan_w7b 3.1)
     else $("set-seed").value = "";
     state.fileNotice.push("불러온 파일의 설정(" + s.start + "–" + s.end + ", " + s.minutes + "분, " + s.courts + "면" +
-      (s.maxGames ? ", 1인당 최대 " + s.maxGames + "경기" : "") + ")을 ① 설정에 채웠습니다." +
+      (s.maxGames ? ", 1인당 최대 " + s.maxGames + "경기" : "") + ")을 ② 설정에 채웠습니다." +
       (same && /^\d{6}$/.test(fs.seed) ? " 대진 번호 " + fs.seed + "도 채웠습니다." : ""));
     if (fs.rest) {
       state.fileNotice.push("⚠ 진행 중에 바꾼 대진은 파일로 다시 만들 수 없습니다(대진을 만든 기기에서만 이어서 바꿀 수 있습니다). 명단과 설정만 불러왔습니다." +
@@ -1110,7 +1179,7 @@
     var box = $("replay-notice");
     clear(box);
     var lines = [];
-    if (state.replaySeed) lines.push("대진 번호 " + state.replaySeed + "로 다시 봅니다. 그날 온 사람과 시각을 똑같이 맞춰야 같은 대진이 나옵니다. 그날 대진표 Excel이 있으면 첫 화면의 [그날 대진표 Excel로]를 쓰세요.");
+    if (state.replaySeed) lines.push("대진 번호 " + state.replaySeed + "로 다시 봅니다. 그날 온 사람과 시각을 똑같이 맞춰야 같은 대진이 나옵니다. 그날 대진표 Excel이 있으면 ① 모임의 [그날 대진표 Excel로]를 쓰세요.");
     lines = lines.concat(state.fileNotice || []);
     lines.forEach(function (t) { box.appendChild(el("p", { text: t })); });
     box.hidden = lines.length === 0;
@@ -1180,11 +1249,11 @@
       saveToday({ format: TODAY_FORMAT, appVersion: Scheduler.SCHEDULER_VERSION, date: s.date,
         settings: { start: s.start, end: s.end, minutes: s.minutes, courts: s.courts, maxGames: s.maxGames },
         current: currentOf(state.result), rounds: [] });
-      Store.clearDraft();
+      dropDraft();
       show("result");
     }
 
-    if (currentView !== "roster") show("roster");   // 진행 상황은 ② 화면에 보인다
+    if (currentView !== "roster") show("roster");   // 진행 상황은 ③ 화면에 보인다
     else refreshSteps();
     setTimeout(tick, 0);
   }
@@ -1208,7 +1277,7 @@
     box.hidden = false;
   }
 
-  // ── 결과 (8절 ③) ───────────────────────────────────────
+  // ── 결과 (8절 ④) ───────────────────────────────────────
   // 화면과 이미지에서만 혼복 팀은 남자를 먼저 보인다. t1·t2(생성 순서)는 그대로 두고 Excel·자기 점검은 그것을 쓴다
   function shownTeam(team, type, genderOf) {
     if (type !== "혼복" || genderOf[team[0]] === "남") return team.slice();
@@ -2297,9 +2366,9 @@
         lambda: res.lambda, Mrest: res.M, version: res.version, relax: relax, before: before }]);
       td.appVersion = Scheduler.SCHEDULER_VERSION;
       saveToday(td);
-      // ② 명단·대진 번호도 바뀐 명단으로 (낡은 결과 판정이 맞도록)
+      // ③ 명단·대진 번호도 바뀐 명단으로 (낡은 결과 판정이 맞도록)
       state.entries = entriesFrom(roster, info);
-      Store.clearDraft();
+      dropDraft();
       $("set-seed").value = seed;
       state.result.snapshot = currentSnapshot();
       renderResult();
@@ -2642,7 +2711,7 @@
   }
 
   // ── 카톡 안 브라우저 (4.3) ──────────────────────────────
-  // ② 명단 화면 첫머리에 안내. 결과 화면의 안내는 [Excel 저장]·[이미지 공유]를 누를 때 보인다
+  // ③ 명단 화면 첫머리에 안내. 결과 화면의 안내는 [Excel 저장]·[이미지 공유]를 누를 때 보인다
   function setupKakaoNotice() {
     if (!IN_KAKAO) return;
     var url = String(location.href).split(/[?#]/)[0];
@@ -2683,13 +2752,13 @@
     });
 
     renderModes();
-    $("home-new").addEventListener("click", function () { if (startNew("")) enterSettings(); });
-    $("home-draft-go").addEventListener("click", continueDraft);
+    $("home-new").addEventListener("click", function () { if (okToRestart() && startNew("")) enterSettings(); });
+    $("home-draft-go").addEventListener("click", function () { continueDraft(false); });
     $("home-replay").addEventListener("click", function () {
       var v = $("home-seed").value.trim();
       if (!/^\d{6}$/.test(v)) { $("home-seed-error").textContent = "대진 번호는 6자리 숫자입니다."; return; }
       $("home-seed-error").textContent = "";
-      if (!startNew(v)) return;                      // 그 모임의 마지막 설정도 함께 (8절 0)
+      if (!okToRestart() || !startNew(v)) return;                      // 그 모임의 마지막 설정도 함께 (8절 0)
       state.replaySeed = v;
       enterSettings();
     });
@@ -2705,14 +2774,14 @@
     ["set-date", "set-start", "set-end", "set-minutes", "set-courts", "set-max"].forEach(function (id) {
       $(id).addEventListener("input", refreshSettings);
     });
-    $("settings-back").addEventListener("click", function () { renderHome(); show("home"); });
+    ["settings-back", "roster-home", "result-home"].forEach(function (id) { $(id).addEventListener("click", goHome); });   // [처음으로] (개정 16)
     $("settings-next").addEventListener("click", enterRoster);
 
     $("att-time").addEventListener("click", function () {
       keepScroll(function () { closeAttCard(); att.time = !att.time; paintTimeMode(); refreshAtt(); });
     });
     $("att-guest").addEventListener("click", addGuest);
-    window.addEventListener("resize", function () { if (currentView === "roster") placeCard(); });   // 화면을 돌리면 한 줄의 버튼 수가 바뀜
+    window.addEventListener("resize", function () { if (currentView === "roster") { placeCard(); showTyping(); } });   // 화면을 돌리면 한 줄의 버튼 수가 바뀜. 키보드가 올라올 때도 일어남
     $("set-seed").addEventListener("input", refreshAtt);
     $("roster-back").addEventListener("click", function () {
       if (state.running) state.running.cancelled = true;
@@ -2728,8 +2797,8 @@
     $("result-excel").addEventListener("click", saveExcel);
     $("result-image").addEventListener("click", shareImage);
     $("stale-rerun").addEventListener("click", function () {
-      if (readSettings().errors.length) { enterSettings(); return; }   // 설정 오류는 ① 화면에서 보인다
-      if (!rosterStatus().ok) { enterRoster(); return; }               // 명단이 덜 고쳐졌으면 ② 화면에서
+      if (readSettings().errors.length) { enterSettings(); return; }   // 설정 오류는 ② 화면에서 보인다
+      if (!rosterStatus().ok) { enterRoster(); return; }               // 명단이 덜 고쳐졌으면 ③ 화면에서
       runGenerate(false);
     });
     $("result-again").addEventListener("click", function () {

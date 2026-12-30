@@ -103,6 +103,16 @@ input.bad, select.bad { border-color: var(--warn); background: var(--warn-bg); }
 .picker-grid, .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 8px 0; }
 .picker-grid label, .form-grid label { display: flex; flex-direction: column; gap: 4px; font-weight: bold; }
 .form-grid small { font-weight: normal; color: var(--muted); }
+/* ② 설정 입력 칸 (개정 16, 5절): 날짜·시작·종료 / 경기 시간·코트 수 / 1인당 최대 */
+.set-grid { display: grid; gap: 4px; max-width: 560px; margin: 8px 0; }
+.set-row { display: grid; gap: 6px; }
+.set-row.three { grid-template-columns: 1.33fr 1fr 1fr; }
+.set-row.two { grid-template-columns: 1fr 1fr; }
+.set-grid label { display: flex; flex-direction: column; gap: 4px; font-weight: bold; min-width: 0; }
+.set-grid input { width: 100%; min-width: 0; }
+.set-grid small { font-weight: normal; color: var(--muted); }
+.set-grid > small { margin-bottom: 8px; }
+.set-grid > label { margin-top: 4px; }
 
 .table-wrap { overflow-x: auto; max-width: 100%; }
 table { border-collapse: collapse; width: 100%; }
@@ -217,7 +227,7 @@ button.group-pick { font-weight: bold; font-size: 1.1rem; border-color: var(--pr
 .mode-box { margin-bottom: 12px; }
 button.choice.soon { background: #f2f2f2; color: #8a949e; border-color: #e3e7eb; }
 
-/* ② 오늘 명단 (개정 15, 4.0.4). 이름 버튼은 칸 크기를 고정하고 시각 줄 자리를 늘 비워 둔다 — 시각이 나타나도 버튼이 밀리지 않게 */
+/* ③ 오늘 명단 (개정 15, 4.0.4). 이름 버튼은 칸 크기를 고정하고 시각 줄 자리를 늘 비워 둔다 — 시각이 나타나도 버튼이 밀리지 않게 */
 #view-roster { overflow-anchor: none; }
 .att-title { font-weight: bold; margin: 0 0 6px; overflow-wrap: anywhere; }
 .att-bar { display: flex; align-items: flex-start; gap: 8px; min-height: 44px; margin-bottom: 6px; }  /* 안내 글이 두 줄이 돼도 버튼과 이름이 움직이지 않게 */
@@ -244,4 +254,10 @@ button.att.open { outline: 3px solid var(--primary); outline-offset: -1px; }
 @media (max-width: 600px) {
   .top h1 { font-size: 1.1rem; }
   .actions { flex-wrap: wrap; }
+  /* 휴대폰 폭에서 날짜·시각 글자가 잘리지 않게: 글자를 조금 줄이고, 달력·시계 그림은 투명하게 칸 전체에 덮는다(칸 어디를 눌러도 열림) */
+  .set-row.three input { position: relative; padding: 6px 4px; font-size: 15px; }
+  .set-row.three input::-webkit-calendar-picker-indicator { position: absolute; top: 0; left: 0; width: 100%; height: 100%; margin: 0; padding: 0; opacity: 0; cursor: pointer; }
+}
+@media (max-width: 380px) {
+  .set-row.three input { font-size: 14px; padding: 6px 2px; }
 }
